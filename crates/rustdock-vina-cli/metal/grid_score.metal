@@ -3,10 +3,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Per-thread array sizes. The host passes the ligand's real atom and torsion
-// counts as preprocessor macros so private arrays are no larger than needed
-// (smaller per-thread footprint, fewer spills, higher occupancy). The
-// defaults are the supported maxima.
 #ifndef RD_MAX_ATOMS
 #define RD_MAX_ATOMS 64
 #endif
@@ -14,6 +10,7 @@ using namespace metal;
 #define RD_MAX_TORSIONS 8
 #endif
 #define RD_MAX_DOF (6 + RD_MAX_TORSIONS)
+#define RD_HESSIAN_SIZE (RD_MAX_DOF * (RD_MAX_DOF + 1) / 2)
 
 struct GridParams {
     uint dimX;
@@ -23,100 +20,24 @@ struct GridParams {
     uint atomCount;
     uint poseCount;
     float spacing;
+    float invSpacing;
     float slope;
     float originX;
     float originY;
     float originZ;
     float curlV;
+    uint mapStride;
+    uint zStride;
+    uint padding0;
 };
 
-inline uint gridIndex(uint x, uint y, uint z, constant GridParams& p) {
-    return x + p.dimX * (y + p.dimY * z);
-}
-
-kernel void scorePoses(
-    device const float* maps [[buffer(0)]],
-    device const packed_float4* atoms [[buffer(1)]],
-    device const packed_float4* translations [[buffer(2)]],
-    device packed_float4* scores [[buffer(3)]],
-    constant GridParams& params [[buffer(4)]],
-    uint pose [[thread_position_in_grid]]
-) {
-    if (pose >= params.poseCount) return;
-
-    const float3 translation = translations[pose].xyz;
-    const uint mapStride = params.dimX * params.dimY * params.dimZ;
-    float energy = 0.0f;
-    float3 totalGradient = 0.0f;
-
-    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
-        const packed_float4 atom = atoms[atomIndex];
-        const float3 location = atom.xyz + translation;
-        const uint mapIndex = min(uint(atom.w), params.mapCount - 1);
-        float3 s = (location - float3(params.originX, params.originY, params.originZ)) / params.spacing;
-        float3 miss = 0.0f;
-        int3 region = 0;
-
-        if (s.x < 0.0f) { miss.x = -s.x; region.x = -1; s.x = 0.0f; }
-        else if (s.x >= float(params.dimX - 1)) { miss.x = s.x - float(params.dimX - 1); region.x = 1; s.x = float(params.dimX - 1); }
-        if (s.y < 0.0f) { miss.y = -s.y; region.y = -1; s.y = 0.0f; }
-        else if (s.y >= float(params.dimY - 1)) { miss.y = s.y - float(params.dimY - 1); region.y = 1; s.y = float(params.dimY - 1); }
-        if (s.z < 0.0f) { miss.z = -s.z; region.z = -1; s.z = 0.0f; }
-        else if (s.z >= float(params.dimZ - 1)) { miss.z = s.z - float(params.dimZ - 1); region.z = 1; s.z = float(params.dimZ - 1); }
-
-        const uint x0 = min(uint(s.x), params.dimX - 2);
-        const uint y0 = min(uint(s.y), params.dimY - 2);
-        const uint z0 = min(uint(s.z), params.dimZ - 2);
-        const float3 fraction = clamp(s - float3(x0, y0, z0), 0.0f, 1.0f);
-        const float3 inverse = 1.0f - fraction;
-        const uint base = mapIndex * mapStride;
-
-        const float f000 = maps[base + gridIndex(x0,     y0,     z0,     params)];
-        const float f100 = maps[base + gridIndex(x0 + 1, y0,     z0,     params)];
-        const float f010 = maps[base + gridIndex(x0,     y0 + 1, z0,     params)];
-        const float f110 = maps[base + gridIndex(x0 + 1, y0 + 1, z0,     params)];
-        const float f001 = maps[base + gridIndex(x0,     y0,     z0 + 1, params)];
-        const float f101 = maps[base + gridIndex(x0 + 1, y0,     z0 + 1, params)];
-        const float f011 = maps[base + gridIndex(x0,     y0 + 1, z0 + 1, params)];
-        const float f111 = maps[base + gridIndex(x0 + 1, y0 + 1, z0 + 1, params)];
-
-        float value =
-            f000 * inverse.x  * inverse.y  * inverse.z +
-            f100 * fraction.x * inverse.y  * inverse.z +
-            f010 * inverse.x  * fraction.y * inverse.z +
-            f110 * fraction.x * fraction.y * inverse.z +
-            f001 * inverse.x  * inverse.y  * fraction.z +
-            f101 * fraction.x * inverse.y  * fraction.z +
-            f011 * inverse.x  * fraction.y * fraction.z +
-            f111 * fraction.x * fraction.y * fraction.z;
-
-        float3 gradient = float3(
-            f000 * -inverse.y * inverse.z + f100 * inverse.y * inverse.z
-                + f010 * -fraction.y * inverse.z + f110 * fraction.y * inverse.z
-                + f001 * -inverse.y * fraction.z + f101 * inverse.y * fraction.z
-                + f011 * -fraction.y * fraction.z + f111 * fraction.y * fraction.z,
-            f000 * inverse.x * -inverse.z + f100 * fraction.x * -inverse.z
-                + f010 * inverse.x * inverse.z + f110 * fraction.x * inverse.z
-                + f001 * inverse.x * -fraction.z + f101 * fraction.x * -fraction.z
-                + f011 * inverse.x * fraction.z + f111 * fraction.x * fraction.z,
-            f000 * inverse.x * inverse.y * -1.0f + f100 * fraction.x * inverse.y * -1.0f
-                + f010 * inverse.x * fraction.y * -1.0f + f110 * fraction.x * fraction.y * -1.0f
-                + f001 * inverse.x * inverse.y + f101 * fraction.x * inverse.y
-                + f011 * inverse.x * fraction.y + f111 * fraction.x * fraction.y
-        );
-
-        if (value > 0.0f) {
-            const float curl = params.curlV / (params.curlV + value);
-            value *= curl;
-            gradient *= curl * curl;
-        }
-
-        energy += value + params.slope * (miss.x + miss.y + miss.z) * params.spacing;
-        totalGradient += gradient / params.spacing + params.slope * float3(region);
-    }
-
-    scores[pose] = packed_float4(totalGradient, energy);
-}
+struct AtomData {
+    float x;
+    float y;
+    float z;
+    // Low 8 bits: affinity map index; bits 8..15: ancestor torsion bitmask.
+    uint packedMeta;
+};
 
 struct SearchParams {
     uint lanes;
@@ -149,9 +70,158 @@ struct TorsionData {
 struct PairData {
     uint a;
     uint b;
-    uint typeA;
-    uint typeB;
+    float optimalDistance;
+    // bit 0: hydrophobic pair
+    // bit 1: hydrogen-bond pair
+    // bits 8..15: torsions containing atom a but not atom b (+ sign)
+    // bits 16..23: torsions containing atom b but not atom a (- sign)
+    uint flags;
 };
+
+inline float evalGridAtom(
+    device const float* maps,
+    constant GridParams& params,
+    float3 location,
+    uint mapIndex,
+    thread float3& outGrad
+) {
+    const float3 origin = float3(params.originX, params.originY, params.originZ);
+    const float3 s = (location - origin) * params.invSpacing;
+    const float3 maxDim = float3(
+        float(params.dimX - 1u),
+        float(params.dimY - 1u),
+        float(params.dimZ - 1u)
+    );
+    const float3 clamped = clamp(s, 0.0f, maxDim);
+    const float3 miss = abs(s - clamped);
+    const float3 region = select(
+        select(float3(0.0f), float3(1.0f), s >= maxDim),
+        float3(-1.0f),
+        s < 0.0f
+    );
+
+    const uint x0 = min(uint(clamped.x), params.dimX - 2u);
+    const uint y0 = min(uint(clamped.y), params.dimY - 2u);
+    const uint z0 = min(uint(clamped.z), params.dimZ - 2u);
+    const float3 f = clamp(clamped - float3(x0, y0, z0), 0.0f, 1.0f);
+
+    const uint idx000 = mapIndex * params.mapStride + x0 + y0 * params.dimX + z0 * params.zStride;
+    const uint idx010 = idx000 + params.dimX;
+    const uint idx001 = idx000 + params.zStride;
+    const uint idx011 = idx010 + params.zStride;
+
+    const float f000 = maps[idx000];
+    const float f100 = maps[idx000 + 1u];
+    const float f010 = maps[idx010];
+    const float f110 = maps[idx010 + 1u];
+    const float f001 = maps[idx001];
+    const float f101 = maps[idx001 + 1u];
+    const float f011 = maps[idx011];
+    const float f111 = maps[idx011 + 1u];
+
+    // Factored 1D-lerp trilinear interpolation for value and partial derivatives (~11 FMAs).
+    const float d00 = f100 - f000;
+    const float d10 = f110 - f010;
+    const float d01 = f101 - f001;
+    const float d11 = f111 - f011;
+
+    const float c00 = fma(f.x, d00, f000);
+    const float c10 = fma(f.x, d10, f010);
+    const float c01 = fma(f.x, d01, f001);
+    const float c11 = fma(f.x, d11, f011);
+
+    const float dy0 = c10 - c00;
+    const float dy1 = c11 - c01;
+    const float c0 = fma(f.y, dy0, c00);
+    const float c1 = fma(f.y, dy1, c01);
+
+    const float dx0 = fma(f.y, d10 - d00, d00);
+    const float dx1 = fma(f.y, d11 - d01, d01);
+
+    const float gz = c1 - c0;
+    float value = fma(f.z, gz, c0);
+    float3 gradient = float3(
+        fma(f.z, dx1 - dx0, dx0),
+        fma(f.z, dy1 - dy0, dy0),
+        gz
+    );
+
+    if (value > 0.0f) {
+        const float curl = params.curlV / (params.curlV + value);
+        value *= curl;
+        gradient *= curl * curl;
+    }
+
+    outGrad = gradient * params.invSpacing + params.slope * region;
+    return value + (params.slope * params.spacing) * (miss.x + miss.y + miss.z);
+}
+
+inline float evalGridAtomEnergyOnly(
+    device const float* maps,
+    constant GridParams& params,
+    float3 location,
+    uint mapIndex
+) {
+    const float3 origin = float3(params.originX, params.originY, params.originZ);
+    const float3 s = (location - origin) * params.invSpacing;
+    const float3 maxDim = float3(
+        float(params.dimX - 1u),
+        float(params.dimY - 1u),
+        float(params.dimZ - 1u)
+    );
+    const float3 clamped = clamp(s, 0.0f, maxDim);
+    const float3 miss = abs(s - clamped);
+
+    const uint x0 = min(uint(clamped.x), params.dimX - 2u);
+    const uint y0 = min(uint(clamped.y), params.dimY - 2u);
+    const uint z0 = min(uint(clamped.z), params.dimZ - 2u);
+    const float3 f = clamp(clamped - float3(x0, y0, z0), 0.0f, 1.0f);
+
+    const uint idx000 = mapIndex * params.mapStride + x0 + y0 * params.dimX + z0 * params.zStride;
+    const uint idx010 = idx000 + params.dimX;
+    const uint idx001 = idx000 + params.zStride;
+    const uint idx011 = idx010 + params.zStride;
+
+    const float c00 = fma(f.x, maps[idx000 + 1u] - maps[idx000], maps[idx000]);
+    const float c10 = fma(f.x, maps[idx010 + 1u] - maps[idx010], maps[idx010]);
+    const float c01 = fma(f.x, maps[idx001 + 1u] - maps[idx001], maps[idx001]);
+    const float c11 = fma(f.x, maps[idx011 + 1u] - maps[idx011], maps[idx011]);
+
+    const float c0 = fma(f.y, c10 - c00, c00);
+    const float c1 = fma(f.y, c11 - c01, c01);
+
+    float value = fma(f.z, c1 - c0, c0);
+    if (value > 0.0f) {
+        value *= params.curlV / (params.curlV + value);
+    }
+    return value + (params.slope * params.spacing) * (miss.x + miss.y + miss.z);
+}
+
+kernel void scorePoses(
+    device const float* maps [[buffer(0)]],
+    constant AtomData* atoms [[buffer(1)]],
+    device const packed_float4* translations [[buffer(2)]],
+    device packed_float4* scores [[buffer(3)]],
+    constant GridParams& params [[buffer(4)]],
+    uint pose [[thread_position_in_grid]]
+) {
+    if (pose >= params.poseCount) return;
+
+    const float3 translation = translations[pose].xyz;
+    float energy = 0.0f;
+    float3 totalGradient = 0.0f;
+
+    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
+        const AtomData atom = atoms[atomIndex];
+        const float3 location = float3(atom.x, atom.y, atom.z) + translation;
+        const uint mapIndex = min(atom.packedMeta & 0xffu, params.mapCount - 1u);
+        float3 grad;
+        energy += evalGridAtom(maps, params, location, mapIndex, grad);
+        totalGradient += grad;
+    }
+
+    scores[pose] = packed_float4(totalGradient, energy);
+}
 
 inline uint randomUInt(thread uint& state) {
     state ^= state << 13;
@@ -161,7 +231,7 @@ inline uint randomUInt(thread uint& state) {
 }
 
 inline float randomUnit(thread uint& state) {
-    return float(randomUInt(state) & 0x00ffffffu) / float(0x01000000u);
+    return float(randomUInt(state) & 0x00ffffffu) * (1.0f / float(0x01000000u));
 }
 
 inline float randomNormal(thread uint& state) {
@@ -184,355 +254,238 @@ inline float4 quaternionMultiply(float4 a, float4 b) {
     );
 }
 
-inline float3 quaternionRotate(float4 q, float3 v) {
-    return v + 2.0f * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+inline float3x3 quaternionToMatrix(float4 q) {
+    const float xx = q.x * q.x;
+    const float yy = q.y * q.y;
+    const float zz = q.z * q.z;
+    const float xy = q.x * q.y;
+    const float xz = q.x * q.z;
+    const float yz = q.y * q.z;
+    const float wx = q.w * q.x;
+    const float wy = q.w * q.y;
+    const float wz = q.w * q.z;
+    return float3x3(
+        float3(1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy)),
+        float3(2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx)),
+        float3(2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy))
+    );
 }
 
-inline float scoreRigidPose(
-    device const float* maps,
-    device const packed_float4* atoms,
-    float3 position,
-    float4 orientation,
-    constant GridParams& params,
-    thread float3& totalGradient
-) {
-    const uint mapStride = params.dimX * params.dimY * params.dimZ;
-    float energy = 0.0f;
-    totalGradient = 0.0f;
-    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
-        const packed_float4 atom = atoms[atomIndex];
-        const float3 location = quaternionRotate(orientation, atom.xyz) + position;
-        const uint mapIndex = min(uint(atom.w), params.mapCount - 1);
-        float3 s = (location - float3(params.originX, params.originY, params.originZ)) / params.spacing;
-        float3 miss = 0.0f;
-        int3 region = 0;
-        if (s.x < 0.0f) { miss.x = -s.x; region.x = -1; s.x = 0.0f; }
-        else if (s.x >= float(params.dimX - 1)) { miss.x = s.x - float(params.dimX - 1); region.x = 1; s.x = float(params.dimX - 1); }
-        if (s.y < 0.0f) { miss.y = -s.y; region.y = -1; s.y = 0.0f; }
-        else if (s.y >= float(params.dimY - 1)) { miss.y = s.y - float(params.dimY - 1); region.y = 1; s.y = float(params.dimY - 1); }
-        if (s.z < 0.0f) { miss.z = -s.z; region.z = -1; s.z = 0.0f; }
-        else if (s.z >= float(params.dimZ - 1)) { miss.z = s.z - float(params.dimZ - 1); region.z = 1; s.z = float(params.dimZ - 1); }
-        const uint x0 = min(uint(s.x), params.dimX - 2);
-        const uint y0 = min(uint(s.y), params.dimY - 2);
-        const uint z0 = min(uint(s.z), params.dimZ - 2);
-        const float3 f = clamp(s - float3(x0, y0, z0), 0.0f, 1.0f);
-        const float3 m = 1.0f - f;
-        const uint base = mapIndex * mapStride;
-        const float f000 = maps[base + gridIndex(x0, y0, z0, params)];
-        const float f100 = maps[base + gridIndex(x0 + 1, y0, z0, params)];
-        const float f010 = maps[base + gridIndex(x0, y0 + 1, z0, params)];
-        const float f110 = maps[base + gridIndex(x0 + 1, y0 + 1, z0, params)];
-        const float f001 = maps[base + gridIndex(x0, y0, z0 + 1, params)];
-        const float f101 = maps[base + gridIndex(x0 + 1, y0, z0 + 1, params)];
-        const float f011 = maps[base + gridIndex(x0, y0 + 1, z0 + 1, params)];
-        const float f111 = maps[base + gridIndex(x0 + 1, y0 + 1, z0 + 1, params)];
-        float value = f000*m.x*m.y*m.z + f100*f.x*m.y*m.z + f010*m.x*f.y*m.z + f110*f.x*f.y*m.z
-            + f001*m.x*m.y*f.z + f101*f.x*m.y*f.z + f011*m.x*f.y*f.z + f111*f.x*f.y*f.z;
-        float3 gradient = float3(
-            f000*-m.y*m.z + f100*m.y*m.z + f010*-f.y*m.z + f110*f.y*m.z + f001*-m.y*f.z + f101*m.y*f.z + f011*-f.y*f.z + f111*f.y*f.z,
-            f000*m.x*-m.z + f100*f.x*-m.z + f010*m.x*m.z + f110*f.x*m.z + f001*m.x*-f.z + f101*f.x*-f.z + f011*m.x*f.z + f111*f.x*f.z,
-            f000*m.x*m.y*-1.0f + f100*f.x*m.y*-1.0f + f010*m.x*f.y*-1.0f + f110*f.x*f.y*-1.0f + f001*m.x*m.y + f101*f.x*m.y + f011*m.x*f.y + f111*f.x*f.y
-        );
-        if (value > 0.0f) {
-            const float curl = params.curlV / (params.curlV + value);
-            value *= curl;
-            gradient *= curl * curl;
-        }
-        energy += value + params.slope * (miss.x + miss.y + miss.z) * params.spacing;
-        totalGradient += gradient / params.spacing + params.slope * float3(region);
-    }
-    return energy;
-}
-
-kernel void rigidDock(
-    device const float* maps [[buffer(0)]],
-    device const packed_float4* atoms [[buffer(1)]],
-    device packed_float4* resultPoses [[buffer(2)]],
-    device packed_float4* resultOrientations [[buffer(3)]],
-    constant GridParams& grid [[buffer(4)]],
-    constant SearchParams& search [[buffer(5)]],
-    uint lane [[thread_position_in_grid]]
-) {
-    if (lane >= search.lanes) return;
-    uint rng = search.seed ^ (lane * 747796405u + 2891336453u);
-    float3 position = float3(search.centerX, search.centerY, search.centerZ)
-        + (float3(randomUnit(rng), randomUnit(rng), randomUnit(rng)) - 0.5f)
-        * float3(search.spanX, search.spanY, search.spanZ);
-    float4 orientation = normalize(float4(
-        randomUnit(rng) * 2.0f - 1.0f,
-        randomUnit(rng) * 2.0f - 1.0f,
-        randomUnit(rng) * 2.0f - 1.0f,
-        randomUnit(rng) * 2.0f - 1.0f
-    ));
-    float3 gradient;
-    float energy = scoreRigidPose(maps, atoms, position, orientation, grid, gradient);
-    float bestEnergy = energy;
-    float3 bestPosition = position;
-    float4 bestOrientation = orientation;
-
-    for (uint step = 0; step < search.steps; ++step) {
-        float3 candidatePosition = position + (float3(randomUnit(rng), randomUnit(rng), randomUnit(rng)) - 0.5f) * 2.0f * search.translationMutation;
-        float3 axis = normalize(float3(randomUnit(rng), randomUnit(rng), randomUnit(rng)) * 2.0f - 1.0f + 1e-6f);
-        const float angle = (randomUnit(rng) * 2.0f - 1.0f) * search.rotationMutation;
-        const float4 delta = float4(axis * sin(angle * 0.5f), cos(angle * 0.5f));
-        float4 candidateOrientation = normalize(quaternionMultiply(delta, orientation));
-        float candidateEnergy = scoreRigidPose(maps, atoms, candidatePosition, candidateOrientation, grid, gradient);
-        for (uint local = 0; local < search.localSteps; ++local) {
-            const float gradientLength = length(gradient);
-            if (gradientLength < 1e-5f) break;
-            candidatePosition -= gradient / gradientLength * min(search.gradientStep, gradientLength * 0.002f);
-            candidateEnergy = scoreRigidPose(maps, atoms, candidatePosition, candidateOrientation, grid, gradient);
-        }
-        const bool accept = candidateEnergy < energy || randomUnit(rng) < exp((energy - candidateEnergy) / search.temperature);
-        if (accept) {
-            position = candidatePosition;
-            orientation = candidateOrientation;
-            energy = candidateEnergy;
-            if (energy < bestEnergy) {
-                bestEnergy = energy;
-                bestPosition = position;
-                bestOrientation = orientation;
-            }
-        }
-    }
-    resultPoses[lane] = packed_float4(bestPosition, bestEnergy);
-    resultOrientations[lane] = packed_float4(bestOrientation);
-}
-
-inline bool torsionContains(const TorsionData torsion, uint atom) {
-    return atom < 32 ? (torsion.maskLow & (1u << atom)) != 0 : (torsion.maskHigh & (1u << (atom - 32))) != 0;
-}
-
-inline float3 rotateAroundAxis(float3 point, float3 axisPoint, float3 axis, float c, float s) {
+inline float3 rotateAroundAxis(float3 point, float3 axisPoint, float3 axis, float c, float s, float oneMinusC) {
     const float3 relative = point - axisPoint;
-    return axisPoint + relative * c + cross(axis, relative) * s + axis * dot(axis, relative) * (1.0f - c);
+    return axisPoint + relative * c + cross(axis, relative) * s + axis * (dot(axis, relative) * oneMinusC);
 }
 
 inline void buildFlexibleCoordinates(
-    device const packed_float4* atoms,
-    device const TorsionData* torsions,
+    constant AtomData* atoms,
+    constant TorsionData* torsions,
     thread const float* angles,
     uint atomCount,
     uint torsionCount,
-    thread packed_float4* coordinates
+    thread packed_float3* coordinates,
+    thread float3* torsionAxis,
+    thread float3* torsionMoment
 ) {
-    for (uint atom = 0; atom < atomCount; ++atom) coordinates[atom] = atoms[atom];
+    for (uint atom = 0; atom < atomCount; ++atom) {
+        const AtomData a = atoms[atom];
+        coordinates[atom] = packed_float3(a.x, a.y, a.z);
+    }
     for (uint torsionIndex = 0; torsionIndex < torsionCount; ++torsionIndex) {
         const TorsionData torsion = torsions[torsionIndex];
-        const float3 axisPoint = coordinates[torsion.parent].xyz;
-        const float3 axis = normalize(coordinates[torsion.child].xyz - axisPoint);
-        // One sin/cos per torsion rather than per rotated atom.
-        const float c = cos(angles[torsionIndex]);
-        const float s = sin(angles[torsionIndex]);
-        for (uint atom = 0; atom < atomCount; ++atom) {
-            if (torsionContains(torsion, atom)) {
-                coordinates[atom].xyz = rotateAroundAxis(coordinates[atom].xyz, axisPoint, axis, c, s);
-            }
+        const float3 axisPoint = float3(coordinates[torsion.parent]);
+        const float3 axis = normalize(float3(coordinates[torsion.child]) - axisPoint);
+        torsionAxis[torsionIndex] = axis;
+        torsionMoment[torsionIndex] = cross(axisPoint, axis);
+        float c;
+        const float s = sincos(angles[torsionIndex], c);
+        const float oneMinusC = 1.0f - c;
+
+        uint maskLo = torsion.maskLow;
+        while (maskLo != 0u) {
+            const uint atom = ctz(maskLo);
+            maskLo &= maskLo - 1u;
+            coordinates[atom] = packed_float3(
+                rotateAroundAxis(float3(coordinates[atom]), axisPoint, axis, c, s, oneMinusC)
+            );
+        }
+        uint maskHi = torsion.maskHigh;
+        while (maskHi != 0u) {
+            const uint atom = 32u + ctz(maskHi);
+            maskHi &= maskHi - 1u;
+            coordinates[atom] = packed_float3(
+                rotateAroundAxis(float3(coordinates[atom]), axisPoint, axis, c, s, oneMinusC)
+            );
         }
     }
 }
 
-constant float xsRadiiMetal[16] = {1.9f,1.9f,1.8f,1.8f,1.8f,1.8f,1.7f,1.7f,1.7f,1.7f,2.0f,2.1f,1.5f,1.8f,2.0f,2.2f};
-inline float xsRadius(uint type) { return xsRadiiMetal[min(type, 15u)]; }
-
-inline bool xsHydrophobic(uint type) {
-    return type == 0 || type == 12 || type == 13 || type == 14 || type == 15;
-}
-
-inline bool xsAcceptor(uint type) { return type == 4 || type == 5 || type == 8 || type == 9; }
-inline bool xsDonor(uint type) { return type == 3 || type == 5 || type == 7 || type == 9 || type == 18; }
-inline bool xsHydrogenBond(uint a, uint b) { return (xsDonor(a) && xsAcceptor(b)) || (xsDonor(b) && xsAcceptor(a)); }
-
-inline float slopeStep(float bad, float good, float value) {
-    if (bad < good) {
-        if (value <= bad) return 0.0f;
-        if (value >= good) return 1.0f;
-    } else {
-        if (value >= bad) return 0.0f;
-        if (value <= good) return 1.0f;
-    }
-    return (value - bad) / (good - bad);
-}
-
-inline float intramolecularEnergy(thread const packed_float4* coordinates, device const PairData* pairs, uint pairCount, float curlV) {
-    float energy = 0.0f;
-    for (uint index = 0; index < pairCount; ++index) {
-        const PairData pair = pairs[index];
-        const float distance = length(coordinates[pair.a].xyz - coordinates[pair.b].xyz);
-        if (distance >= 8.0f) continue;
-        const float d = distance - xsRadius(pair.typeA) - xsRadius(pair.typeB);
-        // exp(-(d/0.5)^2) and exp(-((d-3)/2)^2); squaring by multiplication
-        // avoids pow's log/exp sequence (division by 0.5 and 2 is exact).
-        const float g1 = d * 2.0f, g2 = (d - 3.0f) * 0.5f;
-        const float gauss1 = exp(-(g1 * g1));
-        const float gauss2 = exp(-(g2 * g2));
-        const float repulsion = d < 0.0f ? d * d : 0.0f;
-        const float hydrophobic = xsHydrophobic(pair.typeA) && xsHydrophobic(pair.typeB) ? slopeStep(1.5f, 0.5f, d) : 0.0f;
-        const float hydrogen = xsHydrogenBond(pair.typeA, pair.typeB) ? slopeStep(0.0f, -0.7f, d) : 0.0f;
-        float pairEnergy = -0.035579f * gauss1 - 0.005156f * gauss2 + 0.840245f * repulsion
-            - 0.035069f * hydrophobic - 0.587439f * hydrogen;
-        if (pairEnergy > 0.0f) pairEnergy *= curlV / (curlV + pairEnergy);
-        energy += pairEnergy;
-    }
-    return energy;
-}
-
-inline float slopeDerivative(float bad, float good, float value) {
-    const float low = min(bad, good), high = max(bad, good);
-    return value > low && value < high ? 1.0f / (good - bad) : 0.0f;
-}
-
-inline float intramolecularEnergyGradient(
-    thread const packed_float4* coordinates,
-    device const PairData* pairs,
-    uint pairCount,
-    float curlV,
-    thread float3* gradients
-) {
-    float energy = 0.0f;
-    for (uint index = 0; index < pairCount; ++index) {
-        const PairData pair = pairs[index];
-        const float3 delta = coordinates[pair.a].xyz - coordinates[pair.b].xyz;
-        const float distance = length(delta);
-        if (distance >= 8.0f || distance < 1e-6f) continue;
-        const float d = distance - xsRadius(pair.typeA) - xsRadius(pair.typeB);
-        // exp(-(d/0.5)^2) and exp(-((d-3)/2)^2); squaring by multiplication
-        // avoids pow's log/exp sequence (division by 0.5 and 2 is exact).
-        const float g1 = d * 2.0f, g2 = (d - 3.0f) * 0.5f;
-        const float gauss1 = exp(-(g1 * g1));
-        const float gauss2 = exp(-(g2 * g2));
-        const bool hydroPair = xsHydrophobic(pair.typeA) && xsHydrophobic(pair.typeB);
-        const bool hydrogenPair = xsHydrogenBond(pair.typeA, pair.typeB);
-        const float repulsion = d < 0.0f ? d * d : 0.0f;
-        const float hydrophobic = hydroPair ? slopeStep(1.5f, 0.5f, d) : 0.0f;
-        const float hydrogen = hydrogenPair ? slopeStep(0.0f, -0.7f, d) : 0.0f;
-        float pairEnergy = -0.035579f * gauss1 - 0.005156f * gauss2 + 0.840245f * repulsion
-            - 0.035069f * hydrophobic - 0.587439f * hydrogen;
-        float derivative = -0.035579f * gauss1 * (-8.0f * d)
-            - 0.005156f * gauss2 * (-(d - 3.0f) * 0.5f);
-        if (d < 0.0f) derivative += 0.840245f * 2.0f * d;
-        if (hydroPair) derivative += -0.035069f * slopeDerivative(1.5f, 0.5f, d);
-        if (hydrogenPair) derivative += -0.587439f * slopeDerivative(0.0f, -0.7f, d);
-        if (pairEnergy > 0.0f) {
-            const float curl = curlV / (curlV + pairEnergy);
-            pairEnergy *= curl; derivative *= curl * curl;
-        }
-        energy += pairEnergy;
-        const float3 cartesian = derivative * delta / distance;
-        gradients[pair.a] += cartesian;
-        gradients[pair.b] -= cartesian;
-    }
-    return energy;
-}
-
-inline float scoreFlexiblePose(
+inline float scoreFlexibleEnergyOnly(
     device const float* maps,
-    thread const packed_float4* coordinates,
-    device const PairData* pairs,
+    constant AtomData* atoms,
+    thread const packed_float3* coordinates,
+    constant PairData* pairs,
     float3 position,
     float4 orientation,
     constant GridParams& params,
-    constant SearchParams& search,
-    thread float3& totalGradient
+    constant SearchParams& search
 ) {
-    const uint mapStride = params.dimX * params.dimY * params.dimZ;
-    float energy = intramolecularEnergy(coordinates, pairs, search.pairCount, params.curlV);
-    totalGradient = 0.0f;
-    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
-        const packed_float4 atom = coordinates[atomIndex];
-        const float3 location = quaternionRotate(orientation, atom.xyz) + position;
-        const uint mapIndex = min(uint(atom.w), params.mapCount - 1);
-        float3 s = (location - float3(params.originX, params.originY, params.originZ)) / params.spacing;
-        float3 miss = 0.0f;
-        int3 region = 0;
-        if (s.x < 0.0f) { miss.x = -s.x; region.x = -1; s.x = 0.0f; } else if (s.x >= float(params.dimX - 1)) { miss.x = s.x - float(params.dimX - 1); region.x = 1; s.x = float(params.dimX - 1); }
-        if (s.y < 0.0f) { miss.y = -s.y; region.y = -1; s.y = 0.0f; } else if (s.y >= float(params.dimY - 1)) { miss.y = s.y - float(params.dimY - 1); region.y = 1; s.y = float(params.dimY - 1); }
-        if (s.z < 0.0f) { miss.z = -s.z; region.z = -1; s.z = 0.0f; } else if (s.z >= float(params.dimZ - 1)) { miss.z = s.z - float(params.dimZ - 1); region.z = 1; s.z = float(params.dimZ - 1); }
-        const uint x0 = min(uint(s.x), params.dimX - 2), y0 = min(uint(s.y), params.dimY - 2), z0 = min(uint(s.z), params.dimZ - 2);
-        const float3 f = clamp(s - float3(x0, y0, z0), 0.0f, 1.0f), m = 1.0f - f;
-        const uint base = mapIndex * mapStride;
-        const float f000=maps[base+gridIndex(x0,y0,z0,params)], f100=maps[base+gridIndex(x0+1,y0,z0,params)];
-        const float f010=maps[base+gridIndex(x0,y0+1,z0,params)], f110=maps[base+gridIndex(x0+1,y0+1,z0,params)];
-        const float f001=maps[base+gridIndex(x0,y0,z0+1,params)], f101=maps[base+gridIndex(x0+1,y0,z0+1,params)];
-        const float f011=maps[base+gridIndex(x0,y0+1,z0+1,params)], f111=maps[base+gridIndex(x0+1,y0+1,z0+1,params)];
-        float value=f000*m.x*m.y*m.z+f100*f.x*m.y*m.z+f010*m.x*f.y*m.z+f110*f.x*f.y*m.z+f001*m.x*m.y*f.z+f101*f.x*m.y*f.z+f011*m.x*f.y*f.z+f111*f.x*f.y*f.z;
-        float3 gradient=float3(
-            f000*-m.y*m.z+f100*m.y*m.z+f010*-f.y*m.z+f110*f.y*m.z+f001*-m.y*f.z+f101*m.y*f.z+f011*-f.y*f.z+f111*f.y*f.z,
-            f000*m.x*-m.z+f100*f.x*-m.z+f010*m.x*m.z+f110*f.x*m.z+f001*m.x*-f.z+f101*f.x*-f.z+f011*m.x*f.z+f111*f.x*f.z,
-            f000*m.x*m.y*-1.0f+f100*f.x*m.y*-1.0f+f010*m.x*f.y*-1.0f+f110*f.x*f.y*-1.0f+f001*m.x*m.y+f101*f.x*m.y+f011*m.x*f.y+f111*f.x*f.y);
-        if(value>0.0f){const float curl=params.curlV/(params.curlV+value);value*=curl;gradient*=curl*curl;}
-        energy+=value+params.slope*(miss.x+miss.y+miss.z)*params.spacing;
-        totalGradient+=gradient/params.spacing+params.slope*float3(region);
+    const float3x3 rot = quaternionToMatrix(orientation);
+    float energy = 0.0f;
+
+    for (uint index = 0; index < search.pairCount; ++index) {
+        const PairData pair = pairs[index];
+        const float3 delta = float3(coordinates[pair.a]) - float3(coordinates[pair.b]);
+        const float r2 = dot(delta, delta);
+        if (r2 >= 64.0f || r2 < 1e-12f) continue;
+        const float invDist = rsqrt(r2);
+        const float d = r2 * invDist - pair.optimalDistance;
+        const float g1 = d * 2.0f;
+        const float g2 = (d - 3.0f) * 0.5f;
+        const float gauss1 = exp(-(g1 * g1));
+        const float gauss2 = exp(-(g2 * g2));
+        const float rep = min(d, 0.0f);
+        float pairEnergy = -0.035579f * gauss1 - 0.005156f * gauss2 + 0.840245f * (rep * rep);
+        if ((pair.flags & 1u) != 0u) {
+            pairEnergy -= 0.035069f * clamp(1.5f - d, 0.0f, 1.0f);
+        }
+        if ((pair.flags & 2u) != 0u) {
+            pairEnergy -= 0.587439f * clamp(d * (-1.0f / 0.7f), 0.0f, 1.0f);
+        }
+        if (pairEnergy > 0.0f) {
+            pairEnergy *= params.curlV / (params.curlV + pairEnergy);
+        }
+        energy += pairEnergy;
     }
+
+    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
+        const uint mapIndex = min(atoms[atomIndex].packedMeta & 0xffu, params.mapCount - 1u);
+        const float3 location = rot * float3(coordinates[atomIndex]) + position;
+        energy += evalGridAtomEnergyOnly(maps, params, location, mapIndex);
+    }
+
     return energy;
 }
 
-inline void flexibleDofGradient(
+// Fused energy + DoF gradient evaluator with zero per-atom gradient array.
+// Rigid translation/rotation gradients come purely from grid forces (internal
+// central forces cancel identically); torsion derivatives accumulate on the fly
+// via the scalar triple product identity:
+//   dot(F, cross(axis, c - p)) = dot(axis, cross(c, F)) + dot(F, cross(p, axis))
+inline float scoreAndGradient(
     device const float* maps,
-    thread const packed_float4* coordinates,
-    device const TorsionData* torsions,
-    device const PairData* pairs,
+    constant AtomData* atoms,
+    thread const packed_float3* coordinates,
+    thread const float3* torsionAxis,
+    thread const float3* torsionMoment,
+    constant PairData* pairs,
     float3 position,
     float4 orientation,
     constant GridParams& params,
     constant SearchParams& search,
     thread float* dofGradient
 ) {
-    float3 atomGradient[RD_MAX_ATOMS];
-    for (uint atom = 0; atom < params.atomCount; ++atom) {
-        atomGradient[atom] = 0.0f;
+    const uint torsionCount = search.torsionCount;
+    for (uint t = 0; t < torsionCount; ++t) {
+        dofGradient[6u + t] = 0.0f;
     }
-    intramolecularEnergyGradient(coordinates, pairs, search.pairCount, params.curlV, atomGradient);
-    const uint mapStride = params.dimX * params.dimY * params.dimZ;
-    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
-        const packed_float4 atom = coordinates[atomIndex];
-        const float3 location = quaternionRotate(orientation, atom.xyz) + position;
-        const uint mapIndex = min(uint(atom.w), params.mapCount - 1);
-        float3 s = (location - float3(params.originX, params.originY, params.originZ)) / params.spacing;
-        int3 region = 0;
-        if (s.x < 0.0f) { region.x = -1; s.x = 0.0f; } else if (s.x >= float(params.dimX - 1)) { region.x = 1; s.x = float(params.dimX - 1); }
-        if (s.y < 0.0f) { region.y = -1; s.y = 0.0f; } else if (s.y >= float(params.dimY - 1)) { region.y = 1; s.y = float(params.dimY - 1); }
-        if (s.z < 0.0f) { region.z = -1; s.z = 0.0f; } else if (s.z >= float(params.dimZ - 1)) { region.z = 1; s.z = float(params.dimZ - 1); }
-        const uint x0 = min(uint(s.x), params.dimX - 2), y0 = min(uint(s.y), params.dimY - 2), z0 = min(uint(s.z), params.dimZ - 2);
-        const float3 f = clamp(s - float3(x0, y0, z0), 0.0f, 1.0f), m = 1.0f - f;
-        const uint base = mapIndex * mapStride;
-        const float f000=maps[base+gridIndex(x0,y0,z0,params)], f100=maps[base+gridIndex(x0+1,y0,z0,params)];
-        const float f010=maps[base+gridIndex(x0,y0+1,z0,params)], f110=maps[base+gridIndex(x0+1,y0+1,z0,params)];
-        const float f001=maps[base+gridIndex(x0,y0,z0+1,params)], f101=maps[base+gridIndex(x0+1,y0,z0+1,params)];
-        const float f011=maps[base+gridIndex(x0,y0+1,z0+1,params)], f111=maps[base+gridIndex(x0+1,y0+1,z0+1,params)];
-        float value=f000*m.x*m.y*m.z+f100*f.x*m.y*m.z+f010*m.x*f.y*m.z+f110*f.x*f.y*m.z+f001*m.x*m.y*f.z+f101*f.x*m.y*f.z+f011*m.x*f.y*f.z+f111*f.x*f.y*f.z;
-        float3 gridGradient=float3(
-            f000*-m.y*m.z+f100*m.y*m.z+f010*-f.y*m.z+f110*f.y*m.z+f001*-m.y*f.z+f101*m.y*f.z+f011*-f.y*f.z+f111*f.y*f.z,
-            f000*m.x*-m.z+f100*f.x*-m.z+f010*m.x*m.z+f110*f.x*m.z+f001*m.x*-f.z+f101*f.x*-f.z+f011*m.x*f.z+f111*f.x*f.z,
-            f000*m.x*m.y*-1.0f+f100*f.x*m.y*-1.0f+f010*m.x*f.y*-1.0f+f110*f.x*f.y*-1.0f+f001*m.x*m.y+f101*f.x*m.y+f011*m.x*f.y+f111*f.x*f.y);
-        if(value>0.0f){const float curl=params.curlV/(params.curlV+value);gridGradient*=curl*curl;}
-        atomGradient[atomIndex] = quaternionRotate(orientation, atomGradient[atomIndex])
-            + gridGradient / params.spacing + params.slope * float3(region);
-    }
-    const uint dimensions = 6 + search.torsionCount;
-    for (uint i = 0; i < dimensions; ++i) dofGradient[i] = 0.0f;
-    for (uint atom = 0; atom < params.atomCount; ++atom) {
-        dofGradient[0] += atomGradient[atom].x;
-        dofGradient[1] += atomGradient[atom].y;
-        dofGradient[2] += atomGradient[atom].z;
-        const float3 relative = quaternionRotate(orientation, coordinates[atom].xyz);
-        const float3 torque = cross(relative, atomGradient[atom]);
-        dofGradient[3] += torque.x;
-        dofGradient[4] += torque.y;
-        dofGradient[5] += torque.z;
-    }
-    for (uint torsionIndex = 0; torsionIndex < search.torsionCount; ++torsionIndex) {
-        const TorsionData torsion = torsions[torsionIndex];
-        const float3 axisPoint = coordinates[torsion.parent].xyz;
-        const float3 axis = normalize(coordinates[torsion.child].xyz - axisPoint);
-        float derivative = 0.0f;
-        for (uint atom = 0; atom < params.atomCount; ++atom) {
-            if (!torsionContains(torsion, atom)) continue;
-            const float3 localVelocity = cross(axis, coordinates[atom].xyz - axisPoint);
-            derivative += dot(atomGradient[atom], quaternionRotate(orientation, localVelocity));
+
+    float energy = 0.0f;
+
+    // 1. Intramolecular pair energies and direct torsion derivative accumulation.
+    for (uint index = 0; index < search.pairCount; ++index) {
+        const PairData pair = pairs[index];
+        const float3 ca = float3(coordinates[pair.a]);
+        const float3 delta = ca - float3(coordinates[pair.b]);
+        const float r2 = dot(delta, delta);
+        if (r2 >= 64.0f || r2 < 1e-12f) continue;
+
+        const float invDist = rsqrt(r2);
+        const float d = r2 * invDist - pair.optimalDistance;
+        const float g1 = d * 2.0f;
+        const float g2 = (d - 3.0f) * 0.5f;
+        const float gauss1 = exp(-(g1 * g1));
+        const float gauss2 = exp(-(g2 * g2));
+        const float rep = min(d, 0.0f);
+
+        float pairEnergy = -0.035579f * gauss1 - 0.005156f * gauss2 + 0.840245f * (rep * rep);
+        float derivative = (0.284632f * d) * gauss1 + (0.005156f * g2) * gauss2 + 1.680490f * rep;
+        if ((pair.flags & 1u) != 0u) {
+            pairEnergy -= 0.035069f * clamp(1.5f - d, 0.0f, 1.0f);
+            if (d > 0.5f && d < 1.5f) {
+                derivative += 0.035069f;
+            }
         }
-        dofGradient[6 + torsionIndex] = derivative;
+        if ((pair.flags & 2u) != 0u) {
+            pairEnergy -= 0.587439f * clamp(d * (-1.0f / 0.7f), 0.0f, 1.0f);
+            if (d > -0.7f && d < 0.0f) {
+                derivative += 0.83919857f;
+            }
+        }
+        if (pairEnergy > 0.0f) {
+            const float curl = params.curlV / (params.curlV + pairEnergy);
+            pairEnergy *= curl;
+            derivative *= curl * curl;
+        }
+        energy += pairEnergy;
+
+        const uint posMask = (pair.flags >> 8u) & 0xffu;
+        const uint negMask = (pair.flags >> 16u) & 0xffu;
+        if ((posMask | negMask) != 0u) {
+            const float3 force = (derivative * invDist) * delta;
+            const float3 tau = cross(ca, force);
+            uint m = posMask;
+            while (m != 0u) {
+                const uint t = ctz(m);
+                m &= m - 1u;
+                dofGradient[6u + t] += dot(torsionAxis[t], tau) + dot(force, torsionMoment[t]);
+            }
+            m = negMask;
+            while (m != 0u) {
+                const uint t = ctz(m);
+                m &= m - 1u;
+                dofGradient[6u + t] -= dot(torsionAxis[t], tau) + dot(force, torsionMoment[t]);
+            }
+        }
     }
+
+    // 2. Affinity grid energies, rigid force/torque, and torsion derivatives on the fly.
+    // Build rotation matrix here so it isn't live across the pair loop.
+    const float3x3 rot = quaternionToMatrix(orientation);
+    float3 rigidForce = 0.0f;
+    float3 rigidTorque = 0.0f;
+
+    for (uint atomIndex = 0; atomIndex < params.atomCount; ++atomIndex) {
+        const uint meta = atoms[atomIndex].packedMeta;
+        const uint mapIndex = min(meta & 0xffu, params.mapCount - 1u);
+        const float3 localPos = float3(coordinates[atomIndex]);
+        const float3 relative = rot * localPos;
+        const float3 location = relative + position;
+
+        float3 gridForce;
+        energy += evalGridAtom(maps, params, location, mapIndex, gridForce);
+        rigidForce += gridForce;
+        rigidTorque += cross(relative, gridForce);
+
+        uint tMask = (meta >> 8u) & 0xffu;
+        if (tMask != 0u) {
+            // Row-vector * column-major R computes R^T * gridForce (world -> local).
+            const float3 localForce = gridForce * rot;
+            const float3 localTau = cross(localPos, localForce);
+            while (tMask != 0u) {
+                const uint t = ctz(tMask);
+                tMask &= tMask - 1u;
+                dofGradient[6u + t] += dot(torsionAxis[t], localTau) + dot(localForce, torsionMoment[t]);
+            }
+        }
+    }
+
+    dofGradient[0] = rigidForce.x;
+    dofGradient[1] = rigidForce.y;
+    dofGradient[2] = rigidForce.z;
+    dofGradient[3] = rigidTorque.x;
+    dofGradient[4] = rigidTorque.y;
+    dofGradient[5] = rigidTorque.z;
+    return energy;
 }
 
 inline void applyDofStep(
@@ -547,146 +500,350 @@ inline void applyDofStep(
 ) {
     resultPosition = position + float3(step[0], step[1], step[2]);
     const float3 rotation = float3(step[3], step[4], step[5]);
-    const float rotationAngle = length(rotation);
+    const float rotLenSq = dot(rotation, rotation);
     resultOrientation = orientation;
-    if (rotationAngle > 1e-8f) {
-        const float halfAngle = 0.5f * rotationAngle;
-        resultOrientation = normalize(quaternionMultiply(float4(rotation / rotationAngle * sin(halfAngle), cos(halfAngle)), orientation));
+    if (rotLenSq > 1e-16f) {
+        const float invLen = rsqrt(rotLenSq);
+        const float halfAngle = 0.5f * (rotLenSq * invLen);
+        float c;
+        const float s = sincos(halfAngle, c);
+        resultOrientation = normalize(quaternionMultiply(float4(rotation * (invLen * s), c), orientation));
     }
-    for (uint i = 0; i < 8; ++i) resultAngles[i] = angles[i] + (i < torsionCount ? step[6 + i] : 0.0f);
+    for (uint i = 0; i < RD_MAX_TORSIONS; ++i) {
+        resultAngles[i] = angles[i] + (i < torsionCount ? step[6u + i] : 0.0f);
+    }
 }
 
-inline uint symmetricIndex(uint row, uint column) {
-    const uint high = max(row, column), low = min(row, column);
-    return high * (high + 1u) / 2u + low;
+inline void symMatVec(
+    thread const float* h,
+    thread const float* v,
+    uint n,
+    thread float* out,
+    bool negate
+) {
+    for (uint row = 0; row < n; ++row) {
+        const uint rowBase = row * (row + 1u) / 2u;
+        float acc = 0.0f;
+        for (uint col = 0; col <= row; ++col) {
+            acc = fma(h[rowBase + col], v[col], acc);
+        }
+        for (uint col = row + 1u; col < n; ++col) {
+            acc = fma(h[col * (col + 1u) / 2u + row], v[col], acc);
+        }
+        out[row] = negate ? -acc : acc;
+    }
 }
 
 inline float bfgsRefine(
     device const float* maps,
-    device const packed_float4* atoms,
-    device const TorsionData* torsions,
-    device const PairData* pairs,
+    constant AtomData* atoms,
+    constant TorsionData* torsions,
+    constant PairData* pairs,
     constant GridParams& grid,
     constant SearchParams& search,
+    thread packed_float3* coordinates,
     thread float3& position,
     thread float4& orientation,
     thread float* angles
 ) {
-    const uint n = 6 + search.torsionCount;
-    float inverseHessian[RD_MAX_DOF * (RD_MAX_DOF + 1) / 2];
-    float gradient[RD_MAX_DOF], nextGradient[RD_MAX_DOF], direction[RD_MAX_DOF], stepVector[RD_MAX_DOF], y[RD_MAX_DOF], hy[RD_MAX_DOF];
-    for (uint row = 0; row < n; ++row) for (uint column = 0; column <= row; ++column)
-        inverseHessian[symmetricIndex(row, column)] = row == column ? 1.0f : 0.0f;
-    packed_float4 coordinates[RD_MAX_ATOMS];
+    const uint n = 6u + search.torsionCount;
+    float inverseHessian[RD_HESSIAN_SIZE];
+    float gradient[RD_MAX_DOF], nextGradient[RD_MAX_DOF], direction[RD_MAX_DOF];
+    float stepVector[RD_MAX_DOF], y[RD_MAX_DOF], hy[RD_MAX_DOF];
+
+    for (uint row = 0; row < n; ++row) {
+        const uint rowBase = row * (row + 1u) / 2u;
+        for (uint col = 0; col < row; ++col) {
+            inverseHessian[rowBase + col] = 0.0f;
+        }
+        inverseHessian[rowBase + row] = 1.0f;
+    }
+
     const float3 originalPosition = position;
     const float4 originalOrientation = orientation;
-    float originalAngles[8]; for (uint i = 0; i < 8; ++i) originalAngles[i] = angles[i];
-    buildFlexibleCoordinates(atoms,torsions,angles,grid.atomCount,search.torsionCount,coordinates);
-    float3 ignored;
-    float energy = scoreFlexiblePose(maps,coordinates,pairs,position,orientation,grid,search,ignored);
+    float originalAngles[RD_MAX_TORSIONS];
+    for (uint i = 0; i < RD_MAX_TORSIONS; ++i) originalAngles[i] = angles[i];
+
+    float3 torsionAxis[RD_MAX_TORSIONS];
+    float3 torsionMoment[RD_MAX_TORSIONS];
+    buildFlexibleCoordinates(
+        atoms, torsions, angles, grid.atomCount, search.torsionCount,
+        coordinates, torsionAxis, torsionMoment
+    );
+    float energy = scoreAndGradient(
+        maps, atoms, coordinates, torsionAxis, torsionMoment, pairs,
+        position, orientation, grid, search, gradient
+    );
     const float originalEnergy = energy;
-    flexibleDofGradient(maps,coordinates,torsions,pairs,position,orientation,grid,search,gradient);
+
     for (uint iteration = 0; iteration < search.localSteps; ++iteration) {
         float gradientNorm = 0.0f;
-        for (uint i = 0; i < n; ++i) gradientNorm += gradient[i] * gradient[i];
+        for (uint i = 0; i < n; ++i) gradientNorm = fma(gradient[i], gradient[i], gradientNorm);
         if (gradientNorm < 1e-8f) break;
-        for (uint row = 0; row < n; ++row) {
-            direction[row] = 0.0f;
-            for (uint column = 0; column < n; ++column) direction[row] -= inverseHessian[symmetricIndex(row, column)] * gradient[column];
-        }
+
+        symMatVec(inverseHessian, gradient, n, direction, true);
+
         float directionGradient = 0.0f;
-        for (uint i = 0; i < n; ++i) directionGradient += direction[i] * gradient[i];
+        for (uint i = 0; i < n; ++i) directionGradient = fma(direction[i], gradient[i], directionGradient);
+
         float3 trialPosition = position;
         float4 trialOrientation = orientation;
-        float trialAngles[8];
+        float trialAngles[RD_MAX_TORSIONS];
         float trialEnergy = energy;
         float alpha = 1.0f;
+
         for (uint lineSearch = 0; lineSearch < 10; ++lineSearch) {
             for (uint i = 0; i < n; ++i) stepVector[i] = direction[i] * alpha;
-            applyDofStep(position,orientation,angles,stepVector,search.torsionCount,trialPosition,trialOrientation,trialAngles);
-            buildFlexibleCoordinates(atoms,torsions,trialAngles,grid.atomCount,search.torsionCount,coordinates);
-            trialEnergy = scoreFlexiblePose(maps,coordinates,pairs,trialPosition,trialOrientation,grid,search,ignored);
+            applyDofStep(
+                position, orientation, angles, stepVector, search.torsionCount,
+                trialPosition, trialOrientation, trialAngles
+            );
+            buildFlexibleCoordinates(
+                atoms, torsions, trialAngles, grid.atomCount, search.torsionCount,
+                coordinates, torsionAxis, torsionMoment
+            );
+            trialEnergy = scoreAndGradient(
+                maps, atoms, coordinates, torsionAxis, torsionMoment, pairs,
+                trialPosition, trialOrientation, grid, search, nextGradient
+            );
             if (trialEnergy - energy < 0.0001f * alpha * directionGradient) break;
             alpha *= 0.5f;
         }
-        flexibleDofGradient(maps,coordinates,torsions,pairs,trialPosition,trialOrientation,grid,search,nextGradient);
+
         float ys = 0.0f;
-        for (uint i = 0; i < n; ++i) { y[i] = nextGradient[i] - gradient[i]; ys += y[i] * stepVector[i]; }
-        if (iteration == 0) {
+        for (uint i = 0; i < n; ++i) {
+            y[i] = nextGradient[i] - gradient[i];
+            ys = fma(y[i], stepVector[i], ys);
+        }
+
+        if (iteration == 0u) {
             float yy = 0.0f;
-            for (uint i = 0; i < n; ++i) yy += y[i] * y[i];
+            for (uint i = 0; i < n; ++i) yy = fma(y[i], y[i], yy);
             if (abs(yy) > 1e-7f) {
                 const float diagonal = ys / yy;
-                for (uint row = 0; row < n; ++row) for (uint column = 0; column <= row; ++column)
-                    inverseHessian[symmetricIndex(row, column)] = row == column ? diagonal : 0.0f;
+                for (uint row = 0; row < n; ++row) {
+                    const uint rowBase = row * (row + 1u) / 2u;
+                    for (uint col = 0; col < row; ++col) {
+                        inverseHessian[rowBase + col] = 0.0f;
+                    }
+                    inverseHessian[rowBase + row] = diagonal;
+                }
             }
         }
+
         if (ys > 1e-7f) {
+            symMatVec(inverseHessian, y, n, hy, false);
             float yHy = 0.0f;
+            for (uint i = 0; i < n; ++i) yHy = fma(y[i], hy[i], yHy);
+            const float invYs = 1.0f / ys;
+            const float factor = (1.0f + yHy * invYs) * invYs;
             for (uint row = 0; row < n; ++row) {
-                hy[row] = 0.0f;
-                for (uint column = 0; column < n; ++column) hy[row] += inverseHessian[symmetricIndex(row, column)] * y[column];
-                yHy += y[row] * hy[row];
+                const float sr = stepVector[row];
+                const float hr = hy[row];
+                const uint rowBase = row * (row + 1u) / 2u;
+                for (uint col = 0; col <= row; ++col) {
+                    inverseHessian[rowBase + col] +=
+                        factor * sr * stepVector[col] - (sr * hy[col] + hr * stepVector[col]) * invYs;
+                }
             }
-            const float factor = (1.0f + yHy / ys) / ys;
-            for (uint row = 0; row < n; ++row) for (uint column = 0; column <= row; ++column)
-                inverseHessian[symmetricIndex(row, column)] += factor * stepVector[row] * stepVector[column]
-                    - (stepVector[row] * hy[column] + hy[row] * stepVector[column]) / ys;
         } else {
-            for (uint row = 0; row < n; ++row) for (uint column = 0; column <= row; ++column)
-                inverseHessian[symmetricIndex(row, column)] = row == column ? 1.0f : 0.0f;
+            for (uint row = 0; row < n; ++row) {
+                const uint rowBase = row * (row + 1u) / 2u;
+                for (uint col = 0; col < row; ++col) {
+                    inverseHessian[rowBase + col] = 0.0f;
+                }
+                inverseHessian[rowBase + row] = 1.0f;
+            }
         }
-        position = trialPosition; orientation = trialOrientation; energy = trialEnergy;
-        for (uint i = 0; i < 8; ++i) angles[i] = trialAngles[i];
+
+        position = trialPosition;
+        orientation = trialOrientation;
+        energy = trialEnergy;
+        for (uint i = 0; i < RD_MAX_TORSIONS; ++i) angles[i] = trialAngles[i];
         for (uint i = 0; i < n; ++i) gradient[i] = nextGradient[i];
     }
+
     if (energy > originalEnergy) {
-        position = originalPosition; orientation = originalOrientation;
-        for (uint i = 0; i < 8; ++i) angles[i] = originalAngles[i];
-        buildFlexibleCoordinates(atoms,torsions,angles,grid.atomCount,search.torsionCount,coordinates);
+        position = originalPosition;
+        orientation = originalOrientation;
+        for (uint i = 0; i < RD_MAX_TORSIONS; ++i) angles[i] = originalAngles[i];
         energy = originalEnergy;
     }
     return energy;
 }
 
-kernel void flexibleDock(
+// Single-pose energy + DoF gradient verification kernel (used by unit tests).
+kernel void evalPoseGradient(
     device const float* maps [[buffer(0)]],
-    device const packed_float4* atoms [[buffer(1)]],
+    constant AtomData* atoms [[buffer(1)]],
+    constant TorsionData* torsions [[buffer(2)]],
+    constant PairData* pairs [[buffer(3)]],
+    constant GridParams& grid [[buffer(4)]],
+    constant SearchParams& search [[buffer(5)]],
+    device const float* poseIn [[buffer(6)]],   // [pos.xyz, quat.xyzw, angles[0..8]] (15 floats)
+    device float* gradOut [[buffer(7)]],        // [energy, dofGradient[0..14]] (15 floats)
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u || grid.atomCount > RD_MAX_ATOMS || search.torsionCount > RD_MAX_TORSIONS) return;
+    const float3 position = float3(poseIn[0], poseIn[1], poseIn[2]);
+    const float4 orientation = normalize(float4(poseIn[3], poseIn[4], poseIn[5], poseIn[6]));
+    float angles[RD_MAX_TORSIONS];
+    for (uint i = 0; i < RD_MAX_TORSIONS; ++i) angles[i] = poseIn[7u + i];
+    packed_float3 coordinates[RD_MAX_ATOMS];
+    float3 torsionAxis[RD_MAX_TORSIONS];
+    float3 torsionMoment[RD_MAX_TORSIONS];
+    buildFlexibleCoordinates(
+        atoms, torsions, angles, grid.atomCount, search.torsionCount,
+        coordinates, torsionAxis, torsionMoment
+    );
+    float dofGradient[RD_MAX_DOF];
+    for (uint i = 0; i < RD_MAX_DOF; ++i) dofGradient[i] = 0.0f;
+    const float energy = scoreAndGradient(
+        maps, atoms, coordinates, torsionAxis, torsionMoment, pairs,
+        position, orientation, grid, search, dofGradient
+    );
+    gradOut[0] = energy;
+    for (uint i = 0; i < RD_MAX_DOF; ++i) gradOut[1u + i] = dofGradient[i];
+}
+
+template <uint MAX_ATOMS>
+inline void flexibleDockImpl(
+    device const float* maps,
+    constant AtomData* atoms,
+    device packed_float4* resultPoses,
+    device packed_float4* resultOrientations,
+    constant GridParams& grid,
+    constant SearchParams& search,
+    constant TorsionData* torsions,
+    constant PairData* pairs,
+    device packed_float4* resultAngles,
+    uint lane
+) {
+    if (lane >= search.lanes || grid.atomCount > MAX_ATOMS || search.torsionCount > RD_MAX_TORSIONS) return;
+
+    uint rng = search.seed ^ (lane * 747796405u + 2891336453u);
+    float3 position = float3(search.centerX, search.centerY, search.centerZ)
+        + (float3(randomUnit(rng), randomUnit(rng), randomUnit(rng)) - 0.5f)
+        * float3(search.spanX, search.spanY, search.spanZ);
+    float4 orientation = normalize(float4(
+        randomNormal(rng), randomNormal(rng), randomNormal(rng), randomNormal(rng)
+    ));
+    float angles[RD_MAX_TORSIONS];
+    for (uint i = 0; i < RD_MAX_TORSIONS; ++i) {
+        angles[i] = i < search.torsionCount ? (randomUnit(rng) * 2.0f - 1.0f) * M_PI_F : 0.0f;
+    }
+
+    packed_float3 coordinates[MAX_ATOMS];
+    float3 initAxis[RD_MAX_TORSIONS];
+    float3 initMoment[RD_MAX_TORSIONS];
+    buildFlexibleCoordinates(
+        atoms, torsions, angles, grid.atomCount, search.torsionCount,
+        coordinates, initAxis, initMoment
+    );
+    float energy = scoreFlexibleEnergyOnly(maps, atoms, coordinates, pairs, position, orientation, grid, search);
+
+    float bestEnergy = energy;
+    float3 bestPosition = position;
+    float4 bestOrientation = orientation;
+    float bestAngles[RD_MAX_TORSIONS];
+    for (uint i = 0; i < RD_MAX_TORSIONS; ++i) bestAngles[i] = angles[i];
+
+    const uint mutationChoices = 2u + search.torsionCount;
+    const float invTemperature = 1.0f / search.temperature;
+
+    for (uint step = 0; step < search.steps; ++step) {
+        float3 candidatePosition = position;
+        float4 candidateOrientation = orientation;
+        float candidateAngles[RD_MAX_TORSIONS];
+        for (uint i = 0; i < RD_MAX_TORSIONS; ++i) candidateAngles[i] = angles[i];
+
+        const uint changed = randomUInt(rng) % mutationChoices;
+        if (changed == 0u) {
+            candidatePosition += search.translationMutation * randomInsideSphere(rng);
+        } else if (changed == 1u) {
+            const float3 rotation = search.rotationMutation * randomInsideSphere(rng);
+            const float rotLenSq = dot(rotation, rotation);
+            if (rotLenSq > 1e-16f) {
+                const float invLen = rsqrt(rotLenSq);
+                const float halfAngle = 0.5f * (rotLenSq * invLen);
+                float c;
+                const float s = sincos(halfAngle, c);
+                candidateOrientation = normalize(
+                    quaternionMultiply(float4(rotation * (invLen * s), c), orientation)
+                );
+            }
+        } else {
+            candidateAngles[changed - 2u] = (randomUnit(rng) * 2.0f - 1.0f) * M_PI_F;
+        }
+
+        const float candidateEnergy = bfgsRefine(
+            maps, atoms, torsions, pairs, grid, search,
+            coordinates, candidatePosition, candidateOrientation, candidateAngles
+        );
+        const bool accept = step == 0u
+            || candidateEnergy < energy
+            || randomUnit(rng) < exp((energy - candidateEnergy) * invTemperature);
+        if (accept) {
+            position = candidatePosition;
+            orientation = candidateOrientation;
+            energy = candidateEnergy;
+            for (uint i = 0; i < RD_MAX_TORSIONS; ++i) angles[i] = candidateAngles[i];
+            if (energy < bestEnergy) {
+                bestEnergy = energy;
+                bestPosition = position;
+                bestOrientation = orientation;
+                for (uint i = 0; i < RD_MAX_TORSIONS; ++i) bestAngles[i] = angles[i];
+            }
+        }
+    }
+
+    resultPoses[lane] = packed_float4(bestPosition, bestEnergy);
+    resultOrientations[lane] = packed_float4(bestOrientation);
+    resultAngles[lane * 2u] = packed_float4(bestAngles[0], bestAngles[1], bestAngles[2], bestAngles[3]);
+    resultAngles[lane * 2u + 1u] = packed_float4(bestAngles[4], bestAngles[5], bestAngles[6], bestAngles[7]);
+}
+
+kernel void flexibleDock24(
+    device const float* maps [[buffer(0)]],
+    constant AtomData* atoms [[buffer(1)]],
     device packed_float4* resultPoses [[buffer(2)]],
     device packed_float4* resultOrientations [[buffer(3)]],
     constant GridParams& grid [[buffer(4)]],
     constant SearchParams& search [[buffer(5)]],
-    device const TorsionData* torsions [[buffer(6)]],
-    device const PairData* pairs [[buffer(7)]],
+    constant TorsionData* torsions [[buffer(6)]],
+    constant PairData* pairs [[buffer(7)]],
     device packed_float4* resultAngles [[buffer(8)]],
     uint lane [[thread_position_in_grid]]
 ) {
-    if (lane >= search.lanes || grid.atomCount > RD_MAX_ATOMS || search.torsionCount > RD_MAX_TORSIONS) return;
-    uint rng = search.seed ^ (lane * 747796405u + 2891336453u);
-    float3 position=float3(search.centerX,search.centerY,search.centerZ)+(float3(randomUnit(rng),randomUnit(rng),randomUnit(rng))-0.5f)*float3(search.spanX,search.spanY,search.spanZ);
-    float4 orientation=normalize(float4(randomNormal(rng),randomNormal(rng),randomNormal(rng),randomNormal(rng)));
-    float angles[8]; for(uint i=0;i<8;++i)angles[i]=i<search.torsionCount ? (randomUnit(rng)*2.0f-1.0f)*M_PI_F : 0.0f;
-    packed_float4 coordinates[RD_MAX_ATOMS];
-    buildFlexibleCoordinates(atoms,torsions,angles,grid.atomCount,search.torsionCount,coordinates);
-    float3 gradient;
-    float energy=scoreFlexiblePose(maps,coordinates,pairs,position,orientation,grid,search,gradient);
-    float bestEnergy=energy; float3 bestPosition=position; float4 bestOrientation=orientation; float bestAngles[8]={0,0,0,0,0,0,0,0};
-    for(uint step=0;step<search.steps;++step){
-        float3 candidatePosition=position;
-        float4 candidateOrientation=orientation;
-        float candidateAngles[8]; for(uint i=0;i<8;++i)candidateAngles[i]=angles[i];
-        const uint changed=randomUInt(rng)%(2u+search.torsionCount);
-        if(changed==0u) candidatePosition += search.translationMutation * randomInsideSphere(rng);
-        else if(changed==1u) {
-            const float3 rotation = search.rotationMutation * randomInsideSphere(rng);
-            const float rotationAngle=length(rotation);
-            if(rotationAngle>1e-8f) candidateOrientation=normalize(quaternionMultiply(float4(rotation/rotationAngle*sin(rotationAngle*0.5f),cos(rotationAngle*0.5f)),orientation));
-        } else candidateAngles[changed-2u]=(randomUnit(rng)*2.0f-1.0f)*M_PI_F;
-        float candidateEnergy=bfgsRefine(maps,atoms,torsions,pairs,grid,search,candidatePosition,candidateOrientation,candidateAngles);
-        const bool accept=step==0u||candidateEnergy<energy||randomUnit(rng)<exp((energy-candidateEnergy)/search.temperature);
-        if(accept){position=candidatePosition;orientation=candidateOrientation;energy=candidateEnergy;for(uint i=0;i<8;++i)angles[i]=candidateAngles[i];if(energy<bestEnergy){bestEnergy=energy;bestPosition=position;bestOrientation=orientation;for(uint i=0;i<8;++i)bestAngles[i]=angles[i];}}
-    }
-    resultPoses[lane]=packed_float4(bestPosition,bestEnergy);resultOrientations[lane]=packed_float4(bestOrientation);
-    resultAngles[lane*2]=packed_float4(bestAngles[0],bestAngles[1],bestAngles[2],bestAngles[3]);
-    resultAngles[lane*2+1]=packed_float4(bestAngles[4],bestAngles[5],bestAngles[6],bestAngles[7]);
+    flexibleDockImpl<24u>(maps, atoms, resultPoses, resultOrientations, grid, search, torsions, pairs, resultAngles, lane);
+}
+
+kernel void flexibleDock40(
+    device const float* maps [[buffer(0)]],
+    constant AtomData* atoms [[buffer(1)]],
+    device packed_float4* resultPoses [[buffer(2)]],
+    device packed_float4* resultOrientations [[buffer(3)]],
+    constant GridParams& grid [[buffer(4)]],
+    constant SearchParams& search [[buffer(5)]],
+    constant TorsionData* torsions [[buffer(6)]],
+    constant PairData* pairs [[buffer(7)]],
+    device packed_float4* resultAngles [[buffer(8)]],
+    uint lane [[thread_position_in_grid]]
+) {
+    flexibleDockImpl<40u>(maps, atoms, resultPoses, resultOrientations, grid, search, torsions, pairs, resultAngles, lane);
+}
+
+kernel void flexibleDock(
+    device const float* maps [[buffer(0)]],
+    constant AtomData* atoms [[buffer(1)]],
+    device packed_float4* resultPoses [[buffer(2)]],
+    device packed_float4* resultOrientations [[buffer(3)]],
+    constant GridParams& grid [[buffer(4)]],
+    constant SearchParams& search [[buffer(5)]],
+    constant TorsionData* torsions [[buffer(6)]],
+    constant PairData* pairs [[buffer(7)]],
+    device packed_float4* resultAngles [[buffer(8)]],
+    uint lane [[thread_position_in_grid]]
+) {
+    flexibleDockImpl<RD_MAX_ATOMS>(maps, atoms, resultPoses, resultOrientations, grid, search, torsions, pairs, resultAngles, lane);
 }
