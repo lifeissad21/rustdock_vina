@@ -31,17 +31,20 @@ pub struct ConfSize {
 }
 
 impl ConfSize {
+    #[inline]
     pub fn num_degrees_of_freedom(&self) -> usize {
         sum(&self.ligands) + sum(&self.flex) + 6 * self.ligands.len()
     }
 }
 
+#[inline]
 pub fn torsions_set_to_null(torsions: &mut [Fl]) {
     for torsion in torsions {
         *torsion = 0.0;
     }
 }
 
+#[inline]
 pub fn torsions_increment(torsions: &mut [Fl], change: &[Fl], factor: Fl) {
     assert_eq!(torsions.len(), change.len());
     for (torsion, delta) in torsions.iter_mut().zip(change) {
@@ -50,6 +53,7 @@ pub fn torsions_increment(torsions: &mut [Fl], change: &[Fl], factor: Fl) {
     }
 }
 
+#[inline]
 pub fn torsions_randomize(torsions: &mut [Fl], generator: &mut Rng64) {
     for torsion in torsions {
         *torsion = random_fl(-PI, PI, generator);
@@ -116,31 +120,37 @@ impl Default for RigidConf {
 }
 
 impl RigidConf {
+    #[inline]
     pub fn set_to_null(&mut self) {
         self.position = ZERO_VEC;
         self.orientation = QT_IDENTITY;
     }
 
+    #[inline(always)]
     pub fn increment(&mut self, change: &RigidChange, factor: Fl) {
         self.position += factor * change.position;
         quaternion_increment(&mut self.orientation, factor * change.orientation);
     }
 
+    #[inline]
     pub fn randomize(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut Rng64) {
         self.position = random_in_box(corner1, corner2, generator);
         self.orientation = random_orientation(generator);
     }
 
+    #[inline]
     pub fn too_close(&self, other: &Self, position_cutoff: Fl, orientation_cutoff: Fl) -> bool {
         vec_distance_sqr(self.position, other.position) <= position_cutoff * position_cutoff
             && quaternion_difference(self.orientation, other.orientation).norm_sqr()
                 <= orientation_cutoff * orientation_cutoff
     }
 
+    #[inline]
     pub fn mutate_position(&mut self, spread: Fl, generator: &mut Rng64) {
         self.position += spread * random_inside_sphere(generator);
     }
 
+    #[inline]
     pub fn mutate_orientation(&mut self, spread: Fl, generator: &mut Rng64) {
         quaternion_increment(
             &mut self.orientation,
@@ -173,6 +183,7 @@ impl RigidConf {
         }
     }
 
+    #[inline]
     pub fn apply(&self, input: &[Vec3], output: &mut [Vec3], begin: usize, end: usize) {
         assert_eq!(input.len(), output.len());
         let matrix = quaternion_to_r3(self.orientation);
@@ -189,16 +200,18 @@ pub struct LigandChange {
 }
 
 impl Clone for LigandChange {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
-            rigid: self.rigid.clone(),
+            rigid: self.rigid,
             torsions: self.torsions.clone(),
         }
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
-        self.rigid.clone_from(&source.rigid);
+        self.rigid = source.rigid;
         self.torsions.clone_from(&source.torsions);
     }
 }
@@ -210,31 +223,36 @@ pub struct LigandConf {
 }
 
 impl Clone for LigandConf {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
-            rigid: self.rigid.clone(),
+            rigid: self.rigid,
             torsions: self.torsions.clone(),
         }
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
-        self.rigid.clone_from(&source.rigid);
+        self.rigid = source.rigid;
         self.torsions.clone_from(&source.torsions);
     }
 }
 
 impl LigandConf {
+    #[inline]
     pub fn set_to_null(&mut self) {
         self.rigid.set_to_null();
         torsions_set_to_null(&mut self.torsions);
     }
 
+    #[inline]
     pub fn increment(&mut self, change: &LigandChange, factor: Fl) {
         self.rigid.increment(&change.rigid, factor);
         torsions_increment(&mut self.torsions, &change.torsions, factor);
     }
 
+    #[inline]
     pub fn randomize(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut Rng64) {
         self.rigid.randomize(corner1, corner2, generator);
         torsions_randomize(&mut self.torsions, generator);
@@ -247,6 +265,7 @@ pub struct ResidueChange {
 }
 
 impl Clone for ResidueChange {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             torsions: self.torsions.clone(),
@@ -254,6 +273,7 @@ impl Clone for ResidueChange {
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         self.torsions.clone_from(&source.torsions);
     }
@@ -265,6 +285,7 @@ pub struct ResidueConf {
 }
 
 impl Clone for ResidueConf {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             torsions: self.torsions.clone(),
@@ -272,20 +293,24 @@ impl Clone for ResidueConf {
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         self.torsions.clone_from(&source.torsions);
     }
 }
 
 impl ResidueConf {
+    #[inline]
     pub fn set_to_null(&mut self) {
         torsions_set_to_null(&mut self.torsions);
     }
 
+    #[inline]
     pub fn increment(&mut self, change: &ResidueChange, factor: Fl) {
         torsions_increment(&mut self.torsions, &change.torsions, factor);
     }
 
+    #[inline]
     pub fn randomize(&mut self, generator: &mut Rng64) {
         torsions_randomize(&mut self.torsions, generator);
     }
@@ -298,6 +323,7 @@ pub struct Change {
 }
 
 impl Clone for Change {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             ligands: self.ligands.clone(),
@@ -306,6 +332,7 @@ impl Clone for Change {
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         self.ligands.clone_from(&source.ligands);
         self.flex.clone_from(&source.flex);
@@ -333,6 +360,7 @@ impl Change {
         }
     }
 
+    #[inline]
     pub fn get(&self, mut index: usize) -> Fl {
         for ligand in &self.ligands {
             if index < 3 {
@@ -357,6 +385,7 @@ impl Change {
         panic!("change index out of range");
     }
 
+    #[inline]
     pub fn get_mut(&mut self, mut index: usize) -> &mut Fl {
         for ligand in &mut self.ligands {
             if index < 3 {
@@ -382,6 +411,7 @@ impl Change {
     }
 
     /// Writes the flattened values (same order as `get`) into `out`.
+    #[inline]
     pub fn write_flat(&self, out: &mut [Fl]) {
         let mut k = 0;
         for ligand in &self.ligands {
@@ -399,6 +429,7 @@ impl Change {
     }
 
     /// Reads flattened values (same order as `get`) from `src`.
+    #[inline]
     pub fn read_flat(&mut self, src: &[Fl]) {
         let mut k = 0;
         for ligand in &mut self.ligands {
@@ -421,6 +452,7 @@ impl Change {
         debug_assert_eq!(k, src.len());
     }
 
+    #[inline]
     pub fn num_floats(&self) -> usize {
         self.ligands
             .iter()
@@ -441,6 +473,7 @@ pub struct Conf {
 }
 
 impl Clone for Conf {
+    #[inline]
     fn clone(&self) -> Self {
         Self {
             ligands: self.ligands.clone(),
@@ -449,6 +482,7 @@ impl Clone for Conf {
     }
 
     /// Reuses existing allocations; the search loop copies these every step.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         self.ligands.clone_from(&source.ligands);
         self.flex.clone_from(&source.flex);
@@ -476,6 +510,7 @@ impl Conf {
         }
     }
 
+    #[inline]
     pub fn set_to_null(&mut self) {
         for ligand in &mut self.ligands {
             ligand.set_to_null();
@@ -485,6 +520,7 @@ impl Conf {
         }
     }
 
+    #[inline]
     pub fn increment(&mut self, change: &Change, factor: Fl) {
         for (ligand, change) in self.ligands.iter_mut().zip(&change.ligands) {
             ligand.increment(change, factor);
@@ -565,6 +601,7 @@ impl Conf {
         }
     }
 
+    #[inline]
     pub fn randomize(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut Rng64) {
         for ligand in &mut self.ligands {
             ligand.randomize(corner1, corner2, generator);
@@ -575,7 +612,7 @@ impl Conf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct OutputType {
     pub c: Conf,
     pub e: Fl,
@@ -589,7 +626,41 @@ pub struct OutputType {
     pub coords: Vec<Vec3>,
 }
 
+impl Clone for OutputType {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            c: self.c.clone(),
+            e: self.e,
+            lb: self.lb,
+            ub: self.ub,
+            intra: self.intra,
+            inter: self.inter,
+            conf_independent: self.conf_independent,
+            unbound: self.unbound,
+            total: self.total,
+            coords: self.coords.clone(),
+        }
+    }
+
+    /// Reuses existing `Conf` and `coords` allocations across Monte Carlo steps.
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.c.clone_from(&source.c);
+        self.e = source.e;
+        self.lb = source.lb;
+        self.ub = source.ub;
+        self.intra = source.intra;
+        self.inter = source.inter;
+        self.conf_independent = source.conf_independent;
+        self.unbound = source.unbound;
+        self.total = source.total;
+        self.coords.clone_from(&source.coords);
+    }
+}
+
 impl OutputType {
+    #[inline]
     pub fn new(c: Conf, e: Fl) -> Self {
         Self {
             c,
@@ -608,6 +679,7 @@ impl OutputType {
 
 pub type OutputContainer = Vec<OutputType>;
 
+#[inline]
 pub fn output_compare(a: &OutputType, b: &OutputType) -> std::cmp::Ordering {
     a.e.partial_cmp(&b.e).unwrap_or(std::cmp::Ordering::Equal)
 }
@@ -650,5 +722,37 @@ mod tests {
         torsions_increment(&mut torsions, &[1.0], 1.0);
         assert!(torsions[0] < 0.0);
         assert!(eq_fl(torsions[0], -PI + 0.9));
+    }
+
+    #[test]
+    fn output_type_clone_from_reuses_allocations() {
+        let size = ConfSize {
+            ligands: vec![3],
+            flex: vec![2],
+        };
+        let mut dst = OutputType {
+            coords: vec![Vec3::new(0.0, 0.0, 0.0); 4],
+            ..OutputType::new(Conf::new(&size), 1.0)
+        };
+        let coords_ptr = dst.coords.as_ptr();
+        let torsions_ptr = dst.c.ligands[0].torsions.as_ptr();
+
+        let mut src = OutputType {
+            coords: vec![Vec3::new(1.0, 2.0, 3.0); 4],
+            lb: 0.25,
+            ub: 0.75,
+            intra: -1.0,
+            inter: -5.0,
+            conf_independent: 0.5,
+            unbound: -0.2,
+            total: -5.7,
+            ..OutputType::new(Conf::new(&size), -6.5)
+        };
+        src.c.ligands[0].torsions = vec![0.1, 0.2, 0.3];
+
+        dst.clone_from(&src);
+        assert_eq!(dst, src);
+        assert_eq!(dst.coords.as_ptr(), coords_ptr);
+        assert_eq!(dst.c.ligands[0].torsions.as_ptr(), torsions_ptr);
     }
 }

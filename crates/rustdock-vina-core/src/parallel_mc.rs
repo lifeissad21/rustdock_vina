@@ -1,3 +1,4 @@
+use crate::bfgs::BfgsWorkspace;
 use crate::common::{Fl, Vec3};
 use crate::conf::{OutputContainer, OutputType};
 use crate::coords::add_to_output_container;
@@ -61,13 +62,6 @@ impl ParallelMc {
         M: MonteCarloModel + Clone + Send + Sync,
         F: FnMut(f64),
     {
-        let mut progress = ParallelProgress::new(
-            progress_callback.map(|callback| Box::new(callback) as Box<dyn FnMut(f64)>),
-        );
-        if self.display_progress {
-            progress.init((self.num_tasks as u32 * self.mc.global_steps) as u64);
-        }
-
         assert!(self.num_tasks > 0 && self.num_threads > 0);
         let seeds: Vec<_> = (0..self.num_tasks)
             .map(|_| random_int(0, 1_000_000, generator) as u64)
@@ -80,49 +74,91 @@ impl ParallelMc {
             .collect();
         let next_task = std::sync::atomic::AtomicUsize::new(0);
         let workers = self.num_threads.min(self.num_tasks);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let sender = sender.clone();
-                let (seeds, task_outputs, next_task) = (&seeds, &task_outputs, &next_task);
-                scope.spawn(move || loop {
+        let size = model.size();
+
+        if !self.display_progress {
+            // Skip creating an mpsc channel and run worker 0 directly on the
+            // calling thread (spawning `workers - 1` helper threads).
+            let run_worker = || {
+                let mut task_model = model.clone();
+                let mut workspace = BfgsWorkspace::for_size(&size);
+                loop {
                     let task = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if task >= seeds.len() {
                         break;
                     }
-                    let mut out = Vec::new();
-                    let mut task_model = model.clone();
+                    let mut task_out = Vec::new();
                     let mut rng = Rng64::new(seeds[task]);
-                    let mut steps = 0u64;
-                    let mut tick = || {
-                        steps += 1;
-                        if steps % 100 == 0 {
-                            let _ = sender.send(100);
-                        }
-                    };
-                    self.mc.run(
+                    self.mc.run_with_workspace(
                         &mut task_model,
-                        &mut out,
+                        Some(model),
+                        &mut task_out,
                         corner1,
                         corner2,
-                        if self.display_progress {
-                            Some(&mut tick)
-                        } else {
-                            None
-                        },
+                        None,
                         &mut rng,
+                        &mut workspace,
                     );
-                    if self.display_progress && steps % 100 != 0 {
-                        let _ = sender.send(steps % 100);
-                    }
-                    *task_outputs[task].lock().expect("task output") = out;
-                });
-            }
-            drop(sender);
-            for steps in receiver {
-                progress.advance(steps);
-            }
-        });
+                    *task_outputs[task].lock().expect("task output") = task_out;
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    scope.spawn(run_worker);
+                }
+                run_worker();
+            });
+        } else {
+            let mut progress = ParallelProgress::new(
+                progress_callback.map(|callback| Box::new(callback) as Box<dyn FnMut(f64)>),
+            );
+            progress.init((self.num_tasks as u32 * self.mc.global_steps) as u64);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let sender = sender.clone();
+                    let (seeds, task_outputs, next_task, size) =
+                        (&seeds, &task_outputs, &next_task, &size);
+                    scope.spawn(move || {
+                        let mut task_model = model.clone();
+                        let mut workspace = BfgsWorkspace::for_size(size);
+                        loop {
+                            let task = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if task >= seeds.len() {
+                                break;
+                            }
+                            let mut task_out = Vec::new();
+                            let mut rng = Rng64::new(seeds[task]);
+                            let mut steps = 0u64;
+                            let mut tick = || {
+                                steps += 1;
+                                if steps % 100 == 0 {
+                                    let _ = sender.send(100);
+                                }
+                            };
+                            self.mc.run_with_workspace(
+                                &mut task_model,
+                                Some(model),
+                                &mut task_out,
+                                corner1,
+                                corner2,
+                                Some(&mut tick),
+                                &mut rng,
+                                &mut workspace,
+                            );
+                            if steps % 100 != 0 {
+                                let _ = sender.send(steps % 100);
+                            }
+                            *task_outputs[task].lock().expect("task output") = task_out;
+                        }
+                    });
+                }
+                drop(sender);
+                for steps in receiver {
+                    progress.advance(steps);
+                }
+            });
+        }
         let task_outputs: Vec<OutputContainer> = task_outputs
             .into_iter()
             .map(|out| out.into_inner().expect("task output"))
@@ -200,5 +236,139 @@ mod tests {
             Option::<fn(f64)>::None,
         );
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn parallel_mc_clones_once_per_worker_and_is_thread_count_invariant() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct StatefulModel {
+            size: ConfSize,
+            clones: Arc<AtomicUsize>,
+            current_torsion: Fl,
+            current_pos: Vec3,
+        }
+
+        impl Clone for StatefulModel {
+            fn clone(&self) -> Self {
+                self.clones.fetch_add(1, Ordering::Relaxed);
+                Self {
+                    size: self.size.clone(),
+                    clones: Arc::clone(&self.clones),
+                    current_torsion: self.current_torsion,
+                    current_pos: self.current_pos,
+                }
+            }
+        }
+
+        impl GyrationRadiusModel for StatefulModel {
+            fn gyration_radius(&self, _ligand_index: usize) -> Fl {
+                // Intentionally depends on current conformation to verify step-0
+                // reads the immutable initial model rather than stale worker state.
+                1.5 + 0.5 * self.current_torsion.cos()
+            }
+        }
+
+        impl QuasiNewtonModel for StatefulModel {
+            fn set_conf(&mut self, conf: &Conf) {
+                self.current_pos = conf.ligands[0].rigid.position;
+                self.current_torsion = conf.ligands[0].torsions[0];
+            }
+
+            fn eval_deriv(&mut self, _v: Vec3, gradient: &mut Change) -> Fl {
+                for k in 0..3 {
+                    gradient.ligands[0].rigid.position[k] = 2.0 * self.current_pos[k];
+                    gradient.ligands[0].rigid.orientation[k] = 0.0;
+                }
+                gradient.ligands[0].torsions[0] = self.current_torsion.sin();
+                self.current_pos.norm_sqr() + (1.0 - self.current_torsion.cos())
+            }
+        }
+
+        impl MonteCarloModel for StatefulModel {
+            fn size(&self) -> ConfSize {
+                self.size.clone()
+            }
+
+            fn heavy_atom_movable_coords(&self) -> Vec<Vec3> {
+                vec![self.current_pos]
+            }
+        }
+
+        let clones_1 = Arc::new(AtomicUsize::new(0));
+        let clones_2 = Arc::new(AtomicUsize::new(0));
+        let clones_prog = Arc::new(AtomicUsize::new(0));
+        let make_model = |clones: Arc<AtomicUsize>| StatefulModel {
+            size: ConfSize {
+                ligands: vec![1],
+                flex: vec![],
+            },
+            clones,
+            current_torsion: 0.7,
+            current_pos: Vec3::new(0.0, 0.0, 0.0),
+        };
+
+        let base_mc = MonteCarlo {
+            global_steps: 25,
+            local_steps: 5,
+            num_saved_mins: 5,
+            ..Default::default()
+        };
+
+        let mut out_1 = Vec::new();
+        ParallelMc {
+            mc: base_mc.clone(),
+            num_tasks: 6,
+            num_threads: 1,
+            display_progress: false,
+        }
+        .run(
+            &make_model(Arc::clone(&clones_1)),
+            &mut out_1,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut Rng64::new(42),
+            Option::<fn(f64)>::None,
+        );
+        assert_eq!(clones_1.load(Ordering::Relaxed), 1);
+
+        let mut out_2 = Vec::new();
+        ParallelMc {
+            mc: base_mc.clone(),
+            num_tasks: 6,
+            num_threads: 2,
+            display_progress: false,
+        }
+        .run(
+            &make_model(Arc::clone(&clones_2)),
+            &mut out_2,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut Rng64::new(42),
+            Option::<fn(f64)>::None,
+        );
+        assert_eq!(clones_2.load(Ordering::Relaxed), 2);
+        assert_eq!(out_1, out_2);
+
+        let mut out_prog = Vec::new();
+        let mut progress_updates = Vec::new();
+        ParallelMc {
+            mc: base_mc,
+            num_tasks: 6,
+            num_threads: 2,
+            display_progress: true,
+        }
+        .run(
+            &make_model(Arc::clone(&clones_prog)),
+            &mut out_prog,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut Rng64::new(42),
+            Some(|pct: f64| progress_updates.push(pct)),
+        );
+        assert_eq!(clones_prog.load(Ordering::Relaxed), 2);
+        assert_eq!(out_1, out_prog);
+        assert!(!progress_updates.is_empty());
     }
 }
