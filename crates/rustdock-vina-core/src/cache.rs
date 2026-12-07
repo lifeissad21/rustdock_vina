@@ -1,16 +1,18 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::array3d::Array3d;
 use crate::atom::Atom;
 use crate::atom_constants::*;
 use crate::atom_type::{num_atom_types, AtomTyping};
-use crate::common::{Fl, Vec3};
+use crate::common::{vec_distance_sqr, Fl, Vec3};
 use crate::grid::Grid;
 use crate::grid_dim::{GridDim, GridDims};
 use crate::precalculate::Precalculate;
-use crate::szv_grid::{szv_grid_dims, SzvGrid, SzvGridModel};
+use crate::szv_grid::{szv_grid_dims, SzvAtom, SzvGrid, SzvGridModel};
+use crate::triangular_matrix_index::triangular_matrix_index_permissive;
 
 pub fn convert_xs_to_string(t: usize) -> &'static str {
     match t {
@@ -274,7 +276,8 @@ impl Cache {
                 return Err("Can't write maps. Number of voxels (NELEMENTS) is odd. Use --force_even_voxels.".to_string());
             }
             let filename = format!("{out_prefix}.{}.map", convert_xs_to_string(t));
-            let mut out = fs::File::create(&filename).map_err(|err| err.to_string())?;
+            let file = fs::File::create(&filename).map_err(|err| err.to_string())?;
+            let mut out = BufWriter::new(file);
             writeln!(out, "GRID_PARAMETER_FILE {gpf_filename}").map_err(|err| err.to_string())?;
             writeln!(out, "GRID_DATA_FILE {fld_filename}").map_err(|err| err.to_string())?;
             writeln!(out, "MACROMOLECULE {receptor_filename}").map_err(|err| err.to_string())?;
@@ -292,6 +295,7 @@ impl Cache {
                     }
                 }
             }
+            out.flush().map_err(|err| err.to_string())?;
         }
         Ok(())
     }
@@ -313,6 +317,23 @@ impl Cache {
         atom_types_needed: &[usize],
         threads: usize,
     ) {
+        let _ = self.populate_with_threads_returning_szv(
+            model,
+            precalculate,
+            atom_types_needed,
+            threads,
+        );
+    }
+
+    /// Like `populate_with_threads`, returning the constructed `SzvGrid` when any
+    /// maps were populated so callers (e.g., `NonCache`) can reuse it without rebuilding.
+    pub fn populate_with_threads_returning_szv<M: CacheModel + Sync>(
+        &mut self,
+        model: &M,
+        precalculate: &Precalculate,
+        atom_types_needed: &[usize],
+        threads: usize,
+    ) -> Option<SzvGrid> {
         let mut needed = Vec::new();
         let mut got_c_h = false;
         let mut got_c_p = false;
@@ -338,7 +359,7 @@ impl Cache {
             }
         }
         if needed.is_empty() {
-            return;
+            return None;
         }
 
         let nat = num_atom_types(AtomTyping::Xs);
@@ -350,61 +371,110 @@ impl Cache {
             self.grids[needed[0]].data.dim2(),
         );
 
-        // Each grid point is independent, so z-planes are filled in parallel.
-        // Every point keeps the original receptor-atom summation order, so the
-        // maps are bit-identical for any thread count.
+        let n_needed = needed.len();
+        let smooth = precalculate.smooth_tables();
+        let factor = precalculate.factor();
+        let cutoff_sqr = precalculate.cutoff_sqr();
+        let n_cutoff = precalculate.n_cutoff();
+
+        // Precompute `pair_offsets[t1 * n_needed + j]` once outside the voxel loop.
+        let mut pair_offsets = vec![u32::MAX; nat * n_needed];
+        for t1 in 0..nat {
+            for (j, &t2) in needed.iter().enumerate() {
+                let pair_idx = triangular_matrix_index_permissive(nat, t1, t2);
+                let off = precalculate.table_offset_raw(pair_idx);
+                if off != u32::MAX {
+                    assert!(off as usize + n_cutoff <= smooth.len());
+                }
+                pair_offsets[t1 * n_needed + j] = off;
+            }
+        }
+
+        // Each grid point is independent, so z-planes are filled in parallel via
+        // lock-free atomic work distribution. Every point keeps the exact
+        // receptor-atom summation order, so maps are bit-identical for any thread count.
         let plane = dimensions.0 * dimensions.1;
         let mut storage: Vec<Array3d<Fl>> = needed
             .iter()
             .map(|t| std::mem::take(&mut self.grids[*t].data))
             .collect();
+        for s in &storage {
+            assert_eq!(s.as_slice().len(), dimensions.2 * plane);
+        }
+
         {
+            #[derive(Clone, Copy)]
+            struct SyncMutPtr(*mut Fl);
+            // SAFETY: Each z-plane index `z` in `0..dimensions.2` is claimed by at most one
+            // worker via `AtomicUsize::fetch_add`, so threads write to disjoint `[z * plane .. (z + 1) * plane)` regions.
+            unsafe impl Sync for SyncMutPtr {}
+
             let geometry = &self.grids[needed[0]];
-            let grid_atoms = model.grid_atoms();
-            let cutoff_sqr = precalculate.cutoff_sqr();
-            let mut plane_iters: Vec<_> = storage
+            let x_args: Vec<Fl> = (0..dimensions.0)
+                .map(|x| geometry.init[0] + geometry.factor_inv[0] * x as Fl)
+                .collect();
+            let y_args: Vec<Fl> = (0..dimensions.1)
+                .map(|y| geometry.init[1] + geometry.factor_inv[1] * y as Fl)
+                .collect();
+            let z_args: Vec<Fl> = (0..dimensions.2)
+                .map(|z| geometry.init[2] + geometry.factor_inv[2] * z as Fl)
+                .collect();
+
+            let cx_for_x: Vec<usize> = x_args.iter().map(|&c| ig.axis_cell_index(0, c)).collect();
+            let cy_for_y: Vec<usize> = y_args.iter().map(|&c| ig.axis_cell_index(1, c)).collect();
+            let cz_for_z: Vec<usize> = z_args.iter().map(|&c| ig.axis_cell_index(2, c)).collect();
+            let [ig_dim0, ig_dim1, _] = ig.dims();
+
+            let base_ptrs: Vec<SyncMutPtr> = storage
                 .iter_mut()
-                .map(|data| data.as_mut_slice().chunks_mut(plane))
+                .map(|data| SyncMutPtr(data.as_mut_slice().as_mut_ptr()))
                 .collect();
-            let jobs: Vec<(usize, Vec<&mut [Fl]>)> = (0..dimensions.2)
-                .map(|z| {
-                    let planes = plane_iters
-                        .iter_mut()
-                        .map(|it| it.next().expect("one plane per z"))
-                        .collect();
-                    (z, planes)
-                })
-                .collect();
-            let jobs = std::sync::Mutex::new(jobs.into_iter());
+            let next_z = AtomicUsize::new(0);
+
             let fill = || {
-                let mut affinities = vec![0.0; needed.len()];
+                let mut affinities = vec![0.0; n_needed];
                 loop {
-                    let job = jobs.lock().expect("map job queue").next();
-                    let Some((z, mut planes)) = job else {
+                    let z = next_z.fetch_add(1, Ordering::Relaxed);
+                    if z >= dimensions.2 {
                         break;
-                    };
+                    }
+                    let cz = cz_for_z[z];
+                    let z_coord = z_args[z];
+                    let plane_offset = z * plane;
                     for y in 0..dimensions.1 {
+                        let cy = cy_for_y[y];
+                        let y_coord = y_args[y];
+                        let cell_yz = ig_dim0 * (cy + ig_dim1 * cz);
+                        let mut cached_cx = usize::MAX;
+                        let mut cell_atoms: &[SzvAtom] = &[];
+                        let row_offset = plane_offset + dimensions.0 * y;
                         for x in 0..dimensions.0 {
+                            let cx = cx_for_x[x];
+                            if cx != cached_cx {
+                                cached_cx = cx;
+                                cell_atoms = ig.cell_atoms(cx + cell_yz);
+                            }
                             affinities.fill(0.0);
-                            let probe_coords = geometry.index_to_argument(x, y, z);
-                            for i in ig.possibilities(probe_coords) {
-                                let atom = &grid_atoms[*i];
-                                let t1 = atom.base.atom_type.xs;
+                            let probe_coords = Vec3::new(x_args[x], y_coord, z_coord);
+                            for atom in cell_atoms {
+                                let t1 = atom.xs as usize;
                                 if t1 >= nat {
                                     continue;
                                 }
-                                let r2 = crate::common::vec_distance_sqr(atom.coords, probe_coords);
+                                let r2 = vec_distance_sqr(atom.coords, probe_coords);
                                 if r2 <= cutoff_sqr {
-                                    for (j, t2) in needed.iter().enumerate() {
-                                        let type_pair_index = crate::triangular_matrix_index::triangular_matrix_index_permissive(nat, t1, *t2);
-                                        affinities[j] +=
-                                            precalculate.eval_fast(type_pair_index, r2);
+                                    let k = (factor * r2) as usize;
+                                    let row = &pair_offsets[t1 * n_needed..(t1 + 1) * n_needed];
+                                    for j in 0..n_needed {
+                                        let idx = row[j] as usize + k;
+                                        affinities[j] += (smooth[idx + 1].0 + smooth[idx].0) * 0.5;
                                     }
                                 }
                             }
-                            let offset = x + dimensions.0 * y;
-                            for (j, out) in planes.iter_mut().enumerate() {
-                                out[offset] = affinities[j];
+                            let offset = row_offset + x;
+                            for (j, ptr) in base_ptrs.iter().enumerate() {
+                                // SAFETY: `z` is unique to this worker and `dimensions.0 * y + x < plane`.
+                                unsafe { *ptr.0.add(offset) = affinities[j] };
                             }
                         }
                     }
@@ -424,6 +494,7 @@ impl Cache {
         for (t, data) in needed.iter().zip(storage) {
             self.grids[*t].data = data;
         }
+        Some(ig)
     }
 }
 
@@ -436,13 +507,26 @@ pub fn read_vina_map(
     gds: &mut Vec<GridDims>,
     grid: &mut Grid,
 ) -> Result<(), String> {
-    let input = fs::read_to_string(filename).map_err(|err| format!("{filename}: {err}"))?;
-    let lines: Vec<_> = input.lines().collect();
-    if lines.len() < 6 {
-        return Err(format!("{filename}: incomplete map header"));
+    let file = fs::File::open(filename).map_err(|err| format!("{filename}: {err}"))?;
+    let mut reader = BufReader::new(file);
+    let mut header = [
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
+    for slot in &mut header {
+        let n_read = reader
+            .read_line(slot)
+            .map_err(|err| format!("{filename}: {err}"))?;
+        if n_read == 0 {
+            return Err(format!("{filename}: incomplete map header"));
+        }
     }
     let fields = |index: usize, label: &str, count: usize| -> Result<Vec<&str>, String> {
-        let f: Vec<_> = lines[index].split_whitespace().collect();
+        let f: Vec<_> = header[index].split_whitespace().collect();
         if f.len() != count || f[0] != label {
             return Err(format!("{filename}: invalid {label} header"));
         }
@@ -473,28 +557,40 @@ pub fn read_vina_map(
             .checked_mul(n.checked_add(1).ok_or("Map size overflow")?)
             .ok_or("Map size overflow")?;
     }
-    if lines.len() - 6 != points {
-        return Err(format!(
-            "{filename}: expected {points} grid values, found {}",
-            lines.len() - 6
-        ));
-    }
     if gds.first().is_some_and(|previous| *previous != gd) {
         return Err(format!("{filename}: inconsistent map dimensions"));
     }
     let mut parsed = Grid::default();
     parsed.init(&gd);
-    let nx = gd[0].n_voxels + 1;
-    let ny = gd[1].n_voxels + 1;
-    for (i, line) in lines[6..].iter().enumerate() {
-        let value = line
-            .trim()
-            .parse::<Fl>()
-            .map_err(|e| format!("{filename}: {e}"))?;
-        if !value.is_finite() {
-            return Err(format!("{filename}: nonfinite map value"));
+    let data = parsed.data.as_mut_slice();
+    assert_eq!(data.len(), points);
+
+    let mut line = String::with_capacity(32);
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        let n_read = reader
+            .read_line(&mut line)
+            .map_err(|err| format!("{filename}: {err}"))?;
+        if n_read == 0 {
+            break;
         }
-        *parsed.data.get_mut(i % nx, (i / nx) % ny, i / (nx * ny)) = value;
+        if count < points {
+            let value = line
+                .trim()
+                .parse::<Fl>()
+                .map_err(|e| format!("{filename}: {e}"))?;
+            if !value.is_finite() {
+                return Err(format!("{filename}: nonfinite map value"));
+            }
+            data[count] = value;
+        }
+        count += 1;
+    }
+    if count != points {
+        return Err(format!(
+            "{filename}: expected {points} grid values, found {count}"
+        ));
     }
     gds.push(gd);
     *grid = parsed;
@@ -648,5 +744,117 @@ mod tests {
         };
         assert_eq!(cache.eval(&model, crate::common::MAX_FL), 1.0);
         assert!(cache.is_in_grid(&model, 0.0001));
+    }
+
+    #[test]
+    fn populate_returning_szv_works_with_sparse_precalc_and_threads() {
+        use crate::common::MAX_FL;
+        use crate::scoring_function::{ScoringFunction, ScoringFunctionChoice};
+
+        let dims = [
+            GridDim::new(-4.0, 4.0, 16),
+            GridDim::new(-3.0, 3.0, 12),
+            GridDim::new(-2.0, 4.0, 12),
+        ];
+        let atoms = [
+            (XS_TYPE_C_H, Vec3::new(0.2, 1.1, 0.5)),
+            (XS_TYPE_O_A, Vec3::new(-1.5, -0.7, 2.0)),
+            (XS_TYPE_N_D, Vec3::new(2.4, 0.3, -1.2)),
+        ]
+        .into_iter()
+        .map(|(xs, coords)| {
+            let mut atom = Atom::default();
+            atom.base.atom_type.xs = xs;
+            atom.coords = coords;
+            atom
+        })
+        .collect();
+        let model = FakeModel {
+            atoms,
+            coords: vec![],
+            minus_forces: vec![],
+        };
+        let sf = ScoringFunction::new(
+            ScoringFunctionChoice::Vina,
+            vec![
+                -0.035579, -0.005156, 0.840245, -0.035069, -0.587439, 50.0, 0.05846,
+            ],
+        );
+        let full_p = Precalculate::new(&sf, MAX_FL, 8.0);
+        let receptor_types = [XS_TYPE_C_H, XS_TYPE_O_A, XS_TYPE_N_D];
+        let ligand_types = [XS_TYPE_C_H, XS_TYPE_O_A];
+        let sparse_p =
+            Precalculate::new_for_types(&sf, MAX_FL, 8.0, &receptor_types, &ligand_types);
+
+        let mut c1 = Cache::with_dims(dims, 0.0);
+        let szv1 = c1.populate_with_threads_returning_szv(&model, &full_p, &ligand_types, 1);
+        assert!(szv1.is_some());
+        // Already populated -> returns None.
+        assert!(c1
+            .populate_with_threads_returning_szv(&model, &full_p, &ligand_types, 1)
+            .is_none());
+
+        let mut c4 = Cache::with_dims(dims, 0.0);
+        let szv4 = c4.populate_with_threads_returning_szv(&model, &sparse_p, &ligand_types, 4);
+        assert_eq!(szv1, szv4);
+        assert_eq!(c1, c4);
+    }
+
+    #[test]
+    fn buffered_write_and_streaming_read_roundtrip_and_reject_bad_counts() {
+        use crate::common::MAX_FL;
+        use crate::scoring_function::{ScoringFunction, ScoringFunctionChoice};
+
+        let dims = [
+            GridDim::new(-2.0, 2.0, 4),
+            GridDim::new(-1.0, 1.0, 2),
+            GridDim::new(0.0, 2.0, 2),
+        ];
+        let mut atom = Atom::default();
+        atom.base.atom_type.xs = XS_TYPE_C_H;
+        atom.coords = Vec3::new(0.3, -0.2, 0.7);
+        let model = FakeModel {
+            atoms: vec![atom],
+            coords: vec![],
+            minus_forces: vec![],
+        };
+        let sf = ScoringFunction::new(
+            ScoringFunctionChoice::Vina,
+            vec![
+                -0.035579, -0.005156, 0.840245, -0.035069, -0.587439, 50.0, 0.05846,
+            ],
+        );
+        let p = Precalculate::new(&sf, MAX_FL, 8.0);
+        let mut cache = Cache::with_dims(dims, 1e6);
+        cache.populate(&model, &p, &[XS_TYPE_C_H]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustdock-cache-io-test-{}",
+            crate::random::auto_seed()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let prefix = dir.join("test").to_str().unwrap().to_string();
+        cache
+            .write(&prefix, &[XS_TYPE_C_H], "gpf", "fld", "rec")
+            .unwrap();
+
+        let mut loaded = Cache::new(1e6);
+        loaded.read(&prefix).unwrap();
+        let orig = cache.grid_for_type(XS_TYPE_C_H).unwrap();
+        let read_grid = loaded.grid_for_type(XS_TYPE_C_H).unwrap();
+        assert_eq!(orig.data.as_slice().len(), read_grid.data.as_slice().len());
+        for (&a, &b) in orig.data.as_slice().iter().zip(read_grid.data.as_slice()) {
+            assert!((a - b).abs() <= 0.0001);
+        }
+
+        // Appending an extra value must be rejected.
+        let map_path = format!("{prefix}.C_H.map");
+        let mut content = fs::read_to_string(&map_path).unwrap();
+        content.push_str("0.0000\n");
+        fs::write(&map_path, &content).unwrap();
+        let mut bad = Cache::new(1e6);
+        assert!(bad.read(&prefix).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

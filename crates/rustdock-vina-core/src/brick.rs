@@ -1,7 +1,8 @@
 use crate::common::{vec_distance_sqr, Fl, Vec3};
 
+#[inline]
 pub fn closest_between(begin: Fl, end: Fl, x: Fl) -> Fl {
-    assert!(begin <= end);
+    debug_assert!(begin <= end);
     if x <= begin {
         begin
     } else if x >= end {
@@ -11,6 +12,7 @@ pub fn closest_between(begin: Fl, end: Fl, x: Fl) -> Fl {
     }
 }
 
+#[inline]
 pub fn brick_closest(begin: Vec3, end: Vec3, v: Vec3) -> Vec3 {
     Vec3::new(
         closest_between(begin[0], end[0], v[0]),
@@ -19,6 +21,7 @@ pub fn brick_closest(begin: Vec3, end: Vec3, v: Vec3) -> Vec3 {
     )
 }
 
+#[inline]
 pub fn brick_distance_sqr(begin: Vec3, end: Vec3, v: Vec3) -> Fl {
     vec_distance_sqr(brick_closest(begin, end, v), v)
 }
