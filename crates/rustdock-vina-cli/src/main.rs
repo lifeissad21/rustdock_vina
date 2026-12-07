@@ -199,7 +199,8 @@ fn run_case(
         let mut used_metal = false;
         display.stage("Searching poses and refining candidates…");
         if backend != "off" {
-            match metal::dock(
+            let fast_math = engine.precision.is_fast();
+            match metal::dock_with_fast_math(
                 engine,
                 exhaustiveness,
                 modes,
@@ -207,6 +208,7 @@ fn run_case(
                 max_evals,
                 number(o, "verbosity", "1")?,
                 metal_controls(o)?,
+                fast_math,
             ) {
                 Ok(()) => used_metal = true,
                 Err(error) if backend == "auto" => {
