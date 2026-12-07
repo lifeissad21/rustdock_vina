@@ -32,6 +32,7 @@ pub mod parse_error;
 pub mod parse_pdbqt;
 pub mod potentials;
 pub mod precalculate;
+pub mod precision;
 pub mod quasi_newton;
 pub mod quaternion;
 pub mod random;

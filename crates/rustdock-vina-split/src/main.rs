@@ -1,4 +1,4 @@
-use rustdock_vina_split::{default_prefix, output_names, parse_multimodel_pdbqt, write_pdbqt};
+use rustdock_vina_split::{default_prefix, split_multimodel_pdbqt_streaming};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -33,24 +33,8 @@ fn main() {
 
     let ligand_prefix = ligand_prefix.unwrap_or_else(|| default_prefix(&input, "_ligand_"));
     let flex_prefix = flex_prefix.unwrap_or_else(|| default_prefix(&input, "_flex_"));
-    let models = match parse_multimodel_pdbqt(&input) {
-        Ok(models) => models,
-        Err(err) => {
-            eprintln!("\n\nPDBQT parsing error: {err}\n");
-            std::process::exit(1);
-        }
-    };
-
-    for (model, (ligand_name, flex_name)) in
-        models
-            .iter()
-            .zip(output_names(models.len(), &ligand_prefix, &flex_prefix))
-    {
-        if let Err(err) = write_pdbqt(&model.ligand, ligand_name)
-            .and_then(|_| write_pdbqt(&model.flex, flex_name))
-        {
-            eprintln!("{err}");
-            std::process::exit(1);
-        }
+    if let Err(err) = split_multimodel_pdbqt_streaming(&input, &ligand_prefix, &flex_prefix) {
+        eprintln!("\n\nPDBQT split error: {err}\n");
+        std::process::exit(1);
     }
 }

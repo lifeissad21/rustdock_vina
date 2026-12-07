@@ -11,6 +11,3 @@ path = "src/main.rs"
 [lib]
 name = "rustdock_vina_split"
 path = "src/lib.rs"
-
-[dependencies]
-rustdock-vina-core = { path = "../rustdock-vina-core" }
