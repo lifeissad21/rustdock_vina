@@ -7,7 +7,7 @@ cargo build --release --locked --bin vina --bin vina-benchmark
 ./target/release/vina-benchmark --help
 ```
 
-For your own pair, pass regular CLI inputs (`--receptor`, `--ligand`, `--config` or box coordinates, optional `--maps`) and search settings. `--trials 5 --backends vina,off,on --reference-vina /path/to/official/vina` runs five paired official Vina / Rust CPU / Rust Metal trials. Defaults are `vina,off,on`, using `../vina-multicore-benchmark/bin/vina` when no reference path is supplied. Use `--backends off,on` for Rust-only comparisons. `--metal off` selects CPU alone, `--metal on` selects required Metal alone, and `--backends off,on,auto` includes automatic fallback. CPU and Metal off are the same backend. GPU controls apply only to on. Default trials: three; first seed: 20260717, incremented each trial with matching seeds across backends.
+For your own pair, pass regular CLI inputs (`--receptor`, `--ligand`, `--config` or box coordinates, optional `--maps`) and search settings (including `--precision exact|fast`, default `exact`). `--trials 5 --backends vina,off,on --reference-vina /path/to/official/vina` runs five paired official Vina / Rust CPU / Rust Metal trials. Defaults are `vina,off,on`, using `../vina-multicore-benchmark/bin/vina` when no reference path is supplied. Use `--backends off,on` for Rust-only comparisons. `--metal off` selects CPU alone, `--metal on` selects required Metal alone, and `--backends off,on,auto` includes automatic fallback. CPU and Metal off are the same backend. GPU controls apply only to on. Default trials: three; first seed: 20260717, incremented each trial with matching seeds across backends.
 
 The included dataset can be run from the repository root:
 
@@ -26,13 +26,14 @@ Wall time includes process startup, map loading or generation, GPU compilation w
 
 The manifest and 155 prepared receptor, ligand, box and affinity-map files were copied from the sibling multicore benchmark: DUD-E Diverse, version dude-diverse-100-v1. AMPC, CXCR4, GCR, HIVPR and HIVRT each have 20 cases, at most 38 heavy atoms and eight torsions. Inputs are included here; the sibling directory is not needed. Preparation has not been independently audited. This Rust protocol differs from the sibling stock-Vina/Swift timing protocol.
 
-CPU-only benchmarks work without Metal. Metal requires a compatible Mac, macOS 13+, and Apple Command Line Tools when building the helper.
+CPU-only benchmarks work without Metal. Metal runs in-process on macOS 13+ with a compatible Apple GPU.
 
 Official Vina's CLI cannot combine receptor and maps. For reference comparisons with a receptor, the runner ignores precomputed maps for all backends and generates maps from the same box each run. All timings therefore include map generation and final refinement. Reference version/path, per-run binary/arguments, paired speedup, signed affinity differences and direct pose RMSD are saved. Different minima can give different estimates; this is not crystal-pose accuracy or proof of identical scoring. The reference executable is checked with `--version` and must differ from the Rust binary.
 
 ## Recorded results
 
-- [100-case comparison and graphs](results/100-case/2026-10-09/REPORT.md)
+- [v0.3.0 engine overhaul runtime, memory & stage-speedup figures](results/v0.3.0/)
+- [100-case comparison and graphs (v0.2.0 baseline)](results/100-case/2026-10-09/REPORT.md)
 - [Map-preparation performance review](results/performance/2026-10-09/README.md)
 - [Fixture validation measurements](results/validation/)
 

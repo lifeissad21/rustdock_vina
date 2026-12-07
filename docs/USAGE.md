@@ -13,7 +13,16 @@ cargo build --release --workspace
 
 Terminal output includes run settings, stage messages, a pose table with units, elapsed time and saved-file paths. Colors are enabled only in interactive terminals; set `NO_COLOR=1` to disable them. `--verbosity 0` suppresses run details (score-only actions still print scores).
 
-Use `--metal on` to require Apple Metal GPU search, `--metal auto` to try Metal and fall back to CPU with a diagnostic, or `--metal off` for CPU (the default). Config files also accept `metal = auto`. Non-Mac users can build normally or use `cargo build --release --workspace --no-default-features` to omit Metal support entirely. Metal execution needs macOS 13 or later. Mac builds need Apple Command Line Tools; a missing Swift compiler leaves a working CPU build.
+Use `--metal on` to require Apple Metal GPU search, `--metal auto` to try Metal and fall back to CPU with a diagnostic, or `--metal off` for CPU (the default). Config files also accept `metal = auto`. Non-Mac users can build normally or use `cargo build --release --workspace --no-default-features` to omit Metal support entirely. Metal runs in-process on macOS 13 or later via `objc2-metal`; when Xcode's `xcrun metal` is present at build time, offline `.metallib` shaders are embedded directly, and otherwise shaders compile on first use with persistent `MTLBinaryArchive` disk caching.
+
+## Search precision (`--precision exact|fast`)
+
+Use `--precision exact` (default) or `--precision fast` on `vina` and `vina-benchmark` (or `precision = fast` in config files, and `Vina(..., precision='fast')` in Python):
+
+- **`exact` (default)**: Bit-exact (`0 ULP` drift vs. pre-overhaul Rust) `f64` CPU search using exact `f64` affinity grids, exact `f64` pair tables, and the exact `MT19937` RNG stream. On Metal, selects `-fno-fast-math` shader pipelines.
+- **`fast`**: Uses `f32` affinity grids (`FastGrid`), `f32` pair tables, and `Xoshiro256++` RNG on CPU, and `-ffast-math` pipelines on Metal. Because CPU `fast` uses a different RNG stream and `f32` inner-loop arithmetic, stochastic trajectories differ from `exact` (though results remain thread-count deterministic for a given seed). Final explicit `NonCache` pose refinement and reported affinities always run in exact `f64`.
+
+In `--batch` mode, parsed receptors and affinity maps are reused automatically across ligands, populating only newly needed atom-type grids incrementally.
 
 Metal supports default Vina weights, one ligand, a rigid receptor, up to 64 heavy atoms and 8 torsions, and standard organic atom types. Flexible receptors, macrocycles, custom weights, AD4/Vinardo and `--max_evals` limits require CPU. GPU search uses float32 and different trajectories; final refinement and scoring use the native Rust engine. It does not promise identical CPU poses or guaranteed speedups.
 
@@ -41,7 +50,7 @@ Build from this complete checkout with Cargo available. The wheel bundles the na
 
 ```python
 from rustdock_vina import Vina
-with Vina(sf_name='vina', cpu=2, seed=42) as v:
+with Vina(sf_name='vina', cpu=2, seed=42, precision='exact') as v:
     v.set_receptor('receptor.pdbqt')
     v.set_ligand_from_file('ligand.pdbqt')
     v.compute_vina_maps(center=[15, 54, 17], box_size=[20, 20, 20])
@@ -49,7 +58,7 @@ with Vina(sf_name='vina', cpu=2, seed=42) as v:
     v.write_poses('poses.pdbqt', overwrite=True)
 ```
 
-The Python API follows the preserved Vina frontend and uses a persistent native subprocess. Python currently uses CPU search. For development, set `RUSTDOCK_VINA_SERVER` to the built server and `PYTHONPATH=python`.
+The Python API follows the preserved Vina frontend and uses a persistent native subprocess. Pass `precision='exact'` (default) or `precision='fast'` to `Vina(...)`. Python currently uses CPU search. For development, set `RUSTDOCK_VINA_SERVER` to the built server and `PYTHONPATH=python`.
 
 ## Validation
 
@@ -79,7 +88,7 @@ The benchmark runner is a separate Rust crate (`rustdock-vina-benchmark`); no Bu
   --num_modes 9 --seed 20260717 --benchmark-dir benchmark-results
 ```
 
-`vina` runs official AutoDock Vina; `off` (or `cpu`) is Rust CPU search, `on` requires Metal, and `auto` permits CPU fallback and records which backend actually ran. Select a single backend with `--metal off` or `--metal on`, or compare modes with `--backends vina,off,on,auto`. The default is `vina,off,on`; provide `--reference-vina FILE` (the local sibling binary is the default) or choose `--backends off,on` for Rust-only runs. Each trial uses the same seed across backends; subsequent trials increment it. Experimental GPU controls apply only to `on`. Each run starts a fresh process and includes startup, map loading/generation, search and the backend’s refinement in its wall time. Failed runs stop with a saved log.
+`vina` runs official AutoDock Vina; `off` (or `cpu`) is Rust CPU search, `on` requires Metal, and `auto` permits CPU fallback and records which backend actually ran. Select a single backend with `--metal off` or `--metal on`, or compare modes with `--backends vina,off,on,auto`. Pass `--precision exact` (default) or `--precision fast` to control Rust CPU/Metal search precision. The default is `vina,off,on`; provide `--reference-vina FILE` (the local sibling binary is the default) or choose `--backends off,on` for Rust-only runs. Each trial uses the same seed across backends; subsequent trials increment it. Experimental GPU controls apply only to `on`. Each run starts a fresh process and includes startup, map loading/generation, search and the backend’s refinement in its wall time. Failed runs stop with a saved log.
 
 The command prints per-trial timing, affinity differences and direct heavy-atom RMSD versus official Vina (or Rust CPU when official Vina is omitted), followed by mean timing, affinity and speedup. CSV and JSON records, individual pose files and logs are saved in a new output directory; existing directories are never overwritten. RMSD matches atom serials without alignment or symmetry correction and is not crystal-pose accuracy. Comparing stochastic outputs does not establish scientific equivalence. Use `--check` to check file presence and search-box options without docking (it does not fully validate map contents or Metal compatibility).
 
