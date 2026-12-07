@@ -1,7 +1,7 @@
 //! Stateful local Python bridge. stdout carries only newline-delimited JSON.
-use rustdock_vina_core::{common::Vec3, vina::Vina};
+use rustdock_vina_core::{common::Vec3, precision::SearchPrecision, vina::Vina};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 
 fn argument<T: serde_json::value::Index + Copy>(args: &Value, index: T) -> Result<&Value, String> {
     args.get(index).ok_or("Missing argument".into())
@@ -58,6 +58,11 @@ fn dispatch(engine: &mut Option<Vina>, request: Value) -> Result<Value, String> 
     let v = engine.as_mut().ok_or("Engine has not been initialized")?;
     match method {
         "seed" => return Ok(json!(v.seed)),
+        "precision" => return Ok(json!(v.precision.as_str())),
+        "set_precision" => {
+            let precision: SearchPrecision = string(args, 0)?.parse()?;
+            v.set_precision(precision);
+        }
         "set_receptor" => v.set_receptor(
             string(args, 0)?,
             args.get(1).and_then(Value::as_str).unwrap_or(""),
@@ -122,23 +127,36 @@ fn dispatch(engine: &mut Option<Vina>, request: Value) -> Result<Value, String> 
     }
     Ok(Value::Null)
 }
+fn write_response(out: &mut impl Write, response: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, response).map_err(io::Error::other)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
 fn main() {
     let mut engine = None;
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
     let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for line in io::stdin().lock().lines() {
-        let result = line
+    let mut out = BufWriter::new(stdout.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                let _ = write_response(&mut out, &json!({"error": err.to_string()}));
+                break;
+            }
+        }
+        let result = serde_json::from_str(&line)
             .map_err(|e| e.to_string())
-            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
             .and_then(|request| dispatch(&mut engine, request));
         let response = match result {
-            Ok(value) => json!({"result":value}),
-            Err(error) => json!({"error":error}),
+            Ok(value) => json!({"result": value}),
+            Err(error) => json!({"error": error}),
         };
-        if writeln!(out, "{response}")
-            .and_then(|_| out.flush())
-            .is_err()
-        {
+        if write_response(&mut out, &response).is_err() {
             break;
         }
     }
@@ -158,6 +176,27 @@ mod tests {
             .unwrap(),
             json!(42)
         );
+        assert_eq!(
+            dispatch(&mut engine, json!({"method":"precision","args":[]})).unwrap(),
+            json!("exact")
+        );
+        assert_eq!(
+            dispatch(
+                &mut engine,
+                json!({"method":"set_precision","args":["fast"]})
+            )
+            .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            dispatch(&mut engine, json!({"method":"precision","args":[]})).unwrap(),
+            json!("fast")
+        );
+        assert!(dispatch(
+            &mut engine,
+            json!({"method":"set_precision","args":["bogus"]})
+        )
+        .is_err());
         assert!(dispatch(&mut engine, json!({"method":"optimize","args":[-1]})).is_err());
         assert!(dispatch(&mut engine, json!({"method":"unknown","args":[]})).is_err());
     }

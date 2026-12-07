@@ -1,11 +1,13 @@
 //! Native docking workflow. No external Vina executable is used by this engine.
 use crate::ad4cache::Ad4Cache;
-use crate::cache::Cache;
+use crate::atom_type::num_atom_types;
+use crate::bfgs::BfgsWorkspace;
+use crate::cache::{canonical_xs_map_type, Cache};
 use crate::common::{Fl, Vec3, MAX_FL};
 use crate::conf::{Change, OutputContainer, OutputType};
 use crate::conf_independent::ConfIndependentInputs;
 use crate::coords::add_to_output_container;
-use crate::grid_dim::GridDim;
+use crate::grid_dim::{GridDim, GridDims};
 use crate::igrid::IGrid;
 use crate::model::{Model, SearchModel};
 use crate::monte_carlo::MonteCarlo;
@@ -13,9 +15,50 @@ use crate::non_cache::NonCache;
 use crate::parallel_mc::ParallelMc;
 use crate::parse_pdbqt::{parse_ligand_pdbqt_from_string, parse_receptor_pdbqt};
 use crate::precalculate::{Precalculate, PrecalculateByAtom};
+use crate::precision::SearchPrecision;
 use crate::quasi_newton::QuasiNewton;
 use crate::random::{auto_seed, Rng64};
 use crate::scoring_function::{ScoringFunction, ScoringFunctionChoice};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridSource {
+    None,
+    Computed,
+    Loaded,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedEnergies {
+    all: Fl,
+    flex: Fl,
+    inter_pairs: Fl,
+    other: Fl,
+    lig_intra: Fl,
+}
+
+/// Thread-local slope override around a shared `&NonCache`, enabling parallel
+/// 5-pass explicit refinement while reusing one `SearchModel` per worker thread.
+struct SlopedNonCache<'a> {
+    inner: &'a NonCache,
+    slope: Cell<Fl>,
+}
+
+impl IGrid<Model> for SlopedNonCache<'_> {
+    fn eval(&self, m: &Model, v: Fl) -> Fl {
+        self.inner.eval(m, v)
+    }
+
+    fn eval_intra(&self, m: &mut Model, v: Fl) -> Fl {
+        self.inner.eval_intra(m, v)
+    }
+
+    fn eval_deriv(&self, m: &mut Model, v: Fl) -> Fl {
+        self.inner.eval_deriv_with_slope(m, v, self.slope.get())
+    }
+}
 
 pub struct Vina {
     pub model: Model,
@@ -24,10 +67,13 @@ pub struct Vina {
     choice: ScoringFunctionChoice,
     precalculate: Option<PrecalculateByAtom>,
     grid: Option<DockingGrid>,
+    grid_source: GridSource,
+    cached_movable_types: Vec<usize>,
     explicit: Option<NonCache>,
     pub poses: OutputContainer,
     pub seed: u64,
     pub cpu: usize,
+    pub precision: SearchPrecision,
     no_refine: bool,
 }
 #[derive(Clone)]
@@ -116,6 +162,8 @@ impl Vina {
             choice,
             precalculate: None,
             grid: None,
+            grid_source: GridSource::None,
+            cached_movable_types: Vec::new(),
             explicit: None,
             poses: vec![],
             seed: if seed == 0 { auto_seed() } else { seed },
@@ -124,8 +172,15 @@ impl Vina {
             } else {
                 cpu
             },
+            precision: SearchPrecision::Exact,
             no_refine,
         })
+    }
+    pub fn set_precision(&mut self, precision: SearchPrecision) {
+        self.precision = precision;
+    }
+    pub fn has_loaded_maps(&self) -> bool {
+        self.grid_source == GridSource::Loaded && self.grid.is_some()
     }
     pub fn set_weights(&mut self, mut weights: Vec<Fl>) -> Result<(), String> {
         let count = match self.choice {
@@ -140,6 +195,8 @@ impl Vina {
         }
         self.sf = ScoringFunction::new(self.choice, weights);
         self.grid = None;
+        self.grid_source = GridSource::None;
+        self.cached_movable_types.clear();
         self.explicit = None;
         self.poses.clear();
         self.recalculate();
@@ -157,6 +214,8 @@ impl Vina {
         self.receptor = receptor;
         self.precalculate = None;
         self.grid = None;
+        self.grid_source = GridSource::None;
+        self.cached_movable_types.clear();
         self.explicit = None;
         self.poses.clear();
         Ok(())
@@ -172,7 +231,9 @@ impl Vina {
                     .map_err(|e| e.to_string())?,
             );
         }
-        if self.grid.as_ref().is_some_and(|g| !g.complete(&model)) {
+        if self.grid_source == GridSource::Loaded
+            && self.grid.as_ref().is_some_and(|g| !g.complete(&model))
+        {
             return Err("Loaded maps do not cover all ligand atom types".into());
         }
         self.model = model;
@@ -198,18 +259,87 @@ impl Vina {
     fn recalculate(&mut self) {
         let _t = PhaseTimer::new("pair tables");
         self.precalculate = if self.model.num_ligands() > 0 {
-            Some(PrecalculateByAtom::new(&self.sf, &self.model, MAX_FL, 32.0))
+            let cap = self
+                .model
+                .ligands
+                .iter()
+                .map(|l| l.pairs.len())
+                .sum::<usize>()
+                + self.model.inter_pairs.len()
+                + self.model.other_pairs.len()
+                + self.model.glue_pairs.len();
+            let mut pairs = Vec::with_capacity(cap);
+            for ligand in &self.model.ligands {
+                pairs.extend(ligand.pairs.iter().map(|p| (p.a, p.b)));
+            }
+            pairs.extend(self.model.inter_pairs.iter().map(|p| (p.a, p.b)));
+            pairs.extend(self.model.other_pairs.iter().map(|p| (p.a, p.b)));
+            pairs.extend(self.model.glue_pairs.iter().map(|p| (p.a, p.b)));
+            Some(PrecalculateByAtom::new_for_pairs(
+                &self.sf,
+                &self.model,
+                MAX_FL,
+                32.0,
+                &pairs,
+            ))
         } else {
             None
         };
     }
-    pub fn compute_vina_maps(
-        &mut self,
+    fn receptor_xs_types(&self) -> Vec<usize> {
+        let typing = self.sf.atom_typing();
+        let nat = num_atom_types(typing);
+        let mut seen = vec![false; nat];
+        let mut out = Vec::new();
+        for atom in &self.model.grid_atoms {
+            let t = atom.base.atom_type.get(typing);
+            if t < nat && !seen[t] {
+                seen[t] = true;
+                out.push(t);
+            }
+        }
+        out
+    }
+    fn expand_xs_types(types: &[usize], nat: usize) -> Vec<usize> {
+        let mut seen = vec![false; nat];
+        let mut out = Vec::new();
+        for &t in types {
+            if t < nat && !seen[t] {
+                seen[t] = true;
+                out.push(t);
+            }
+            if let Some(ct) = canonical_xs_map_type(t) {
+                if ct < nat && !seen[ct] {
+                    seen[ct] = true;
+                    out.push(ct);
+                }
+            }
+        }
+        out
+    }
+    fn explicit_types_cover(&self, model: &Model) -> bool {
+        let nat = num_atom_types(self.sf.atom_typing());
+        for atom in &model.atoms[..model.num_movable_atoms()] {
+            let a_xs = atom.base.atom_type.xs;
+            let Some(t1) = canonical_xs_map_type(a_xs) else {
+                continue;
+            };
+            if t1 >= nat {
+                continue;
+            }
+            if !self.cached_movable_types.contains(&a_xs) {
+                return false;
+            }
+        }
+        true
+    }
+    fn compute_grid_dims(
+        &self,
         center: Vec3,
         size: Vec3,
         spacing: Fl,
         even: bool,
-    ) -> Result<(), String> {
+    ) -> Result<GridDims, String> {
         if self.choice == ScoringFunctionChoice::Ad42 {
             return Err("AD4 requires precomputed AutoGrid maps".into());
         }
@@ -245,26 +375,151 @@ impl Vina {
                 "Grid exceeds 100 million points; increase spacing or reduce box size".into(),
             );
         }
+        Ok(dims)
+    }
+    pub fn compute_vina_maps(
+        &mut self,
+        center: Vec3,
+        size: Vec3,
+        spacing: Fl,
+        even: bool,
+    ) -> Result<(), String> {
+        let dims = self.compute_grid_dims(center, size, spacing, even)?;
         let _t = PhaseTimer::new("affinity maps");
-        let t_p = PhaseTimer::new("  type tables");
-        let p = Precalculate::new_with_threads(&self.sf, MAX_FL, 32.0, self.cpu);
-        drop(t_p);
-        let mut grid = Cache::with_dims(dims, 1e6);
         let types = if self.model.num_ligands() > 0 {
             self.model.get_movable_atom_types(self.sf.atom_typing())
         } else {
             self.sf.atom_types()
         };
+        let nat = num_atom_types(self.sf.atom_typing());
+        let receptor_types = self.receptor_xs_types();
+        let expanded_types = Self::expand_xs_types(&types, nat);
+        let t_p = PhaseTimer::new("  type tables");
+        let p = Precalculate::new_for_types_with_threads(
+            &self.sf,
+            MAX_FL,
+            32.0,
+            &receptor_types,
+            &expanded_types,
+            self.cpu,
+        );
+        drop(t_p);
+        let mut grid = Cache::with_dims(dims, 1e6);
         let t_pop = PhaseTimer::new("  populate");
-        grid.populate_with_threads(&self.model, &p, &types, self.cpu);
+        let szv = grid.populate_with_threads_returning_szv(&self.model, &p, &types, self.cpu);
         drop(t_pop);
         let _t_nc = PhaseTimer::new("  refine setup");
         self.explicit = if self.no_refine {
             None
         } else {
-            Some(NonCache::new(&self.model, dims, p, 1e6))
+            Some(match szv {
+                Some(szv) => NonCache::with_szv_grid(szv, dims, p, 1e6),
+                None => NonCache::new(&self.model, dims, p, 1e6),
+            })
         };
         self.grid = Some(DockingGrid::Vina(grid));
+        self.grid_source = GridSource::Computed;
+        self.cached_movable_types = expanded_types;
+        self.poses.clear();
+        Ok(())
+    }
+    /// Ensures Vina affinity maps cover the current ligand and search box.
+    ///
+    /// When computed maps with identical grid dimensions already exist (for example
+    /// across ligands in `--batch` mode), existing affinity maps and `SzvGrid` are
+    /// reused and only newly encountered atom types are populated incrementally.
+    pub fn ensure_vina_maps(
+        &mut self,
+        center: Vec3,
+        size: Vec3,
+        spacing: Fl,
+        even: bool,
+    ) -> Result<(), String> {
+        let dims = self.compute_grid_dims(center, size, spacing, even)?;
+        let same_computed_grid = self.grid_source == GridSource::Computed
+            && matches!(&self.grid, Some(DockingGrid::Vina(g)) if g.gd() == dims);
+        if !same_computed_grid {
+            return self.compute_vina_maps(center, size, spacing, even);
+        }
+
+        let types = if self.model.num_ligands() > 0 {
+            self.model.get_movable_atom_types(self.sf.atom_typing())
+        } else {
+            self.sf.atom_types()
+        };
+        let nat = num_atom_types(self.sf.atom_typing());
+        let expanded_types = Self::expand_xs_types(&types, nat);
+        let cache_complete = match self.grid.as_ref() {
+            Some(DockingGrid::Vina(g)) => g.are_atom_types_grid_initialized(&types),
+            _ => false,
+        };
+        let explicit_complete = self.no_refine
+            || (self.explicit.is_some()
+                && expanded_types
+                    .iter()
+                    .all(|t| self.cached_movable_types.contains(t)));
+        if cache_complete && explicit_complete {
+            self.poses.clear();
+            return Ok(());
+        }
+
+        let _t = PhaseTimer::new("affinity maps (incremental)");
+        let receptor_types = self.receptor_xs_types();
+        let mut all_movable_types = self.cached_movable_types.clone();
+        for &t in &expanded_types {
+            if !all_movable_types.contains(&t) {
+                all_movable_types.push(t);
+            }
+        }
+
+        if !cache_complete {
+            let Some(DockingGrid::Vina(grid)) = self.grid.as_mut() else {
+                unreachable!("checked same_computed_grid above");
+            };
+            if self.no_refine {
+                let missing_types: Vec<usize> = types
+                    .iter()
+                    .filter_map(|&t| canonical_xs_map_type(t))
+                    .filter(|&t| t < nat && !grid.is_atom_type_grid_initialized(t))
+                    .collect();
+                let p = Precalculate::new_for_types_with_threads(
+                    &self.sf,
+                    MAX_FL,
+                    32.0,
+                    &receptor_types,
+                    &missing_types,
+                    self.cpu,
+                );
+                grid.populate_with_threads(&self.model, &p, &types, self.cpu);
+            } else {
+                let p = Precalculate::new_for_types_with_threads(
+                    &self.sf,
+                    MAX_FL,
+                    32.0,
+                    &receptor_types,
+                    &all_movable_types,
+                    self.cpu,
+                );
+                let szv =
+                    grid.populate_with_threads_returning_szv(&self.model, &p, &types, self.cpu);
+                self.explicit = Some(match szv {
+                    Some(szv) => NonCache::with_szv_grid(szv, dims, p, 1e6),
+                    None => NonCache::new(&self.model, dims, p, 1e6),
+                });
+            }
+        } else if !self.no_refine {
+            let p = Precalculate::new_for_types_with_threads(
+                &self.sf,
+                MAX_FL,
+                32.0,
+                &receptor_types,
+                &all_movable_types,
+                self.cpu,
+            );
+            self.explicit = Some(NonCache::new(&self.model, dims, p, 1e6));
+        }
+
+        self.cached_movable_types = all_movable_types;
         self.poses.clear();
         Ok(())
     }
@@ -281,17 +536,28 @@ impl Vina {
         if self.model.num_ligands() > 0 && !grid.complete(&self.model) {
             return Err("Maps are missing required ligand atom types".into());
         }
+        let all_types = self.sf.atom_types();
         self.explicit = if !self.no_refine && !self.model.grid_atoms.is_empty() {
+            let receptor_types = self.receptor_xs_types();
             Some(NonCache::new(
                 &self.model,
                 grid.dims(),
-                Precalculate::new_with_threads(&self.sf, MAX_FL, 32.0, self.cpu),
+                Precalculate::new_for_types_with_threads(
+                    &self.sf,
+                    MAX_FL,
+                    32.0,
+                    &receptor_types,
+                    &all_types,
+                    self.cpu,
+                ),
                 1e6,
             ))
         } else {
             None
         };
         self.grid = Some(grid);
+        self.grid_source = GridSource::Loaded;
+        self.cached_movable_types = all_types;
         self.poses.clear();
         Ok(())
     }
@@ -324,6 +590,9 @@ impl Vina {
         if !g.complete(&self.model) {
             return Err("Required atom-type maps are missing".into());
         }
+        if self.explicit.is_some() && !self.explicit_types_cover(&self.model) {
+            return Err("Required atom-type maps are missing".into());
+        }
         Ok(())
     }
     pub fn score(&mut self) -> Result<[Fl; 8], String> {
@@ -350,6 +619,33 @@ impl Vina {
         }
         Ok(self.score_with_intra(unbound))
     }
+    fn score_with_cached(
+        &self,
+        inputs: &ConfIndependentInputs,
+        e: CachedEnergies,
+        unbound: Fl,
+    ) -> [Fl; 8] {
+        let intra = e.flex + e.other + e.lig_intra;
+        let inter = e.all - e.flex + e.inter_pairs;
+        let (total, torsion, unbound) = if self.choice == ScoringFunctionChoice::Ad42 {
+            let t = self.sf.conf_independent_from_inputs(inputs, 0.0);
+            (inter + t, t, intra)
+        } else {
+            let raw = inter + intra - unbound;
+            let total = self.sf.conf_independent_from_inputs(inputs, raw);
+            (total, total - raw, unbound)
+        };
+        [
+            total,
+            e.all - e.flex,
+            e.inter_pairs,
+            e.flex,
+            e.other,
+            e.lig_intra,
+            torsion,
+            unbound,
+        ]
+    }
     fn score_with_intra(&mut self, unbound: Fl) -> [Fl; 8] {
         let p = self.precalculate.as_ref().unwrap();
         let (all, flex) = if let Some(g) = &self.explicit {
@@ -364,30 +660,15 @@ impl Vina {
                 g.eval_intra(&mut self.model, 1000.0),
             )
         };
-        let inter_pairs = self.model.eval_inter(p, AUTHENTIC);
-        let other = self.model.evalo(p, AUTHENTIC);
-        let lig_intra = self.model.evali(p, AUTHENTIC);
-        let intra = flex + other + lig_intra;
-        let inter = all - flex + inter_pairs;
-        let inputs = ConfIndependentInputs::from_model(&self.model);
-        let (total, torsion, unbound) = if self.choice == ScoringFunctionChoice::Ad42 {
-            let t = self.sf.conf_independent_from_inputs(&inputs, 0.0);
-            (inter + t, t, intra)
-        } else {
-            let raw = inter + intra - unbound;
-            let total = self.sf.conf_independent_from_inputs(&inputs, raw);
-            (total, total - raw, unbound)
-        };
-        [
-            total,
-            all - flex,
-            inter_pairs,
+        let cached = CachedEnergies {
+            all,
             flex,
-            other,
-            lig_intra,
-            torsion,
-            unbound,
-        ]
+            inter_pairs: self.model.eval_inter(p, AUTHENTIC),
+            other: self.model.evalo(p, AUTHENTIC),
+            lig_intra: self.model.evali(p, AUTHENTIC),
+        };
+        let inputs = ConfIndependentInputs::from_model(&self.model);
+        self.score_with_cached(&inputs, cached, unbound)
     }
     pub fn optimize(&mut self, max_steps: u32) -> Result<[Fl; 8], String> {
         self.ready()?;
@@ -406,12 +687,28 @@ impl Vina {
         };
         let grid = self.grid.as_ref().unwrap();
         let p = self.precalculate.as_ref().unwrap();
+        let size = self.model.get_size();
+        let mut adapter = SearchModel::new(self.model.clone(), p, grid);
+        let mut gradient = Change::new(&size);
+        let mut workspace = BfgsWorkspace::for_size(&size);
+        let qn = QuasiNewton {
+            max_steps: steps,
+            average_required_improvement: 0.0,
+        };
         for _ in 0..5 {
-            optimize_model(&mut self.model, p, grid, &mut out, steps);
-            if grid.within(&self.model) {
+            qn.optimize_with_workspace(
+                &mut adapter,
+                &mut out,
+                &mut gradient,
+                AUTHENTIC,
+                &mut 0,
+                &mut workspace,
+            );
+            if grid.within(&adapter.model) {
                 break;
             }
         }
+        self.model = adapter.model;
         self.poses.clear();
         self.score()
     }
@@ -589,7 +886,7 @@ impl Vina {
         ])
     }
 
-    pub fn finalize_poses(&mut self, mut unique: OutputContainer) -> Result<(), String> {
+    pub fn finalize_poses(&mut self, unique: OutputContainer) -> Result<(), String> {
         self.ready()?;
         let _t = PhaseTimer::new("refinement");
         let size = self.model.get_size();
@@ -618,37 +915,130 @@ impl Vina {
         let local_steps = (25 + self.model.num_movable_atoms()) as u32 / 3;
         let p = self.precalculate.as_ref().unwrap();
         let grid = self.grid.as_ref().unwrap();
-        if let Some(explicit) = &mut self.explicit {
-            for pose in &mut unique {
-                for pass in 0..5 {
-                    explicit.slope = 100.0 * 10.0_f64.powi(2 * pass);
-                    optimize_model(&mut self.model, p, explicit, pose, local_steps);
-                    if explicit.within(&self.model, 0.0001) {
-                        break;
+
+        let mut entries: Vec<(OutputType, Option<CachedEnergies>)> =
+            if let Some(explicit) = self.explicit.as_ref() {
+                let base_model = &self.model;
+                let slots: Vec<Mutex<Option<(OutputType, CachedEnergies)>>> = unique
+                    .into_iter()
+                    .map(|pose| {
+                        Mutex::new(Some((
+                            pose,
+                            CachedEnergies {
+                                all: 0.0,
+                                flex: 0.0,
+                                inter_pairs: 0.0,
+                                other: 0.0,
+                                lig_intra: 0.0,
+                            },
+                        )))
+                    })
+                    .collect();
+                let next = AtomicUsize::new(0);
+                let workers = self.cpu.clamp(1, slots.len());
+                let run_worker = || {
+                    let sloped = SlopedNonCache {
+                        inner: explicit,
+                        slope: Cell::new(100.0),
+                    };
+                    let mut adapter = SearchModel::new(base_model.clone(), p, &sloped);
+                    let mut gradient = Change::new(&size);
+                    let mut workspace = BfgsWorkspace::for_size(&size);
+                    let qn = QuasiNewton {
+                        max_steps: local_steps,
+                        average_required_improvement: 0.0,
+                    };
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= slots.len() {
+                            break;
+                        }
+                        let (mut pose, _) = slots[idx]
+                            .lock()
+                            .expect("pose slot")
+                            .take()
+                            .expect("pose present");
+                        for pass in 0..5 {
+                            sloped.slope.set(100.0 * 10.0_f64.powi(2 * pass));
+                            qn.optimize_with_workspace(
+                                &mut adapter,
+                                &mut pose,
+                                &mut gradient,
+                                AUTHENTIC,
+                                &mut 0,
+                                &mut workspace,
+                            );
+                            if explicit.within(&adapter.model, 0.0001) {
+                                break;
+                            }
+                        }
+                        adapter.model.set(&pose.c);
+                        pose.coords = adapter.model.get_heavy_atom_movable_coords();
+                        let all = explicit.eval(&adapter.model, 1000.0);
+                        let flex = explicit.eval_intra(&mut adapter.model, 1000.0);
+                        let inter_pairs = adapter.model.eval_inter(p, AUTHENTIC);
+                        let other = adapter.model.evalo(p, AUTHENTIC);
+                        let lig_intra = adapter.model.evali(p, AUTHENTIC);
+                        pose.e = all + inter_pairs + other + lig_intra;
+                        *slots[idx].lock().expect("pose slot") = Some((
+                            pose,
+                            CachedEnergies {
+                                all,
+                                flex,
+                                inter_pairs,
+                                other,
+                                lig_intra,
+                            },
+                        ));
                     }
+                };
+                if workers == 1 {
+                    run_worker();
+                } else {
+                    std::thread::scope(|scope| {
+                        for _ in 1..workers {
+                            scope.spawn(run_worker);
+                        }
+                        run_worker();
+                    });
                 }
-                explicit.slope = 1e6;
-                self.model.set(&pose.c);
-                pose.coords = self.model.get_heavy_atom_movable_coords();
-                pose.e = explicit.eval(&self.model, 1000.0)
-                    + self.model.eval_inter(p, AUTHENTIC)
-                    + self.model.evalo(p, AUTHENTIC)
-                    + self.model.evali(p, AUTHENTIC);
-            }
-        }
-        unique.sort_by(crate::conf::output_compare);
-        let best = unique.first().ok_or("No docking poses found")?;
-        self.model.set(&best.c);
+                slots
+                    .into_iter()
+                    .map(|slot| {
+                        let (pose, cached) =
+                            slot.into_inner().expect("pose slot").expect("refined pose");
+                        (pose, Some(cached))
+                    })
+                    .collect()
+            } else {
+                unique.into_iter().map(|pose| (pose, None)).collect()
+            };
+
+        entries.sort_by(|a, b| crate::conf::output_compare(&a.0, &b.0));
+        let (best_pose, best_cached) = entries.first().ok_or("No docking poses found")?;
         let unbound = if self.choice == ScoringFunctionChoice::Ad42 {
             0.0
-        } else if let Some(g) = &self.explicit {
-            self.model.eval_intramolecular(p, g, AUTHENTIC)
+        } else if let Some(best_e) = *best_cached {
+            (best_e.lig_intra + best_e.flex) + best_e.other
         } else {
+            self.model.set(&best_pose.c);
             self.model.eval_intramolecular(p, grid, AUTHENTIC)
         };
-        for pose in &mut unique {
-            self.model.set(&pose.c);
-            let es = self.score_with_intra(unbound);
+        let inputs = ConfIndependentInputs::from_model(&self.model);
+        for (pose, cached) in &mut entries {
+            let es = if let Some(e) = *cached {
+                self.score_with_cached(&inputs, e, unbound)
+            } else {
+                self.model.set(&pose.c);
+                let cached = CachedEnergies {
+                    all: grid.eval(&self.model, 1000.0),
+                    flex: grid.eval_intra(&mut self.model, 1000.0),
+                    inter_pairs: self.model.eval_inter(p, AUTHENTIC),
+                    other: self.model.evalo(p, AUTHENTIC),
+                    lig_intra: self.model.evali(p, AUTHENTIC),
+                };
+                self.score_with_cached(&inputs, cached, unbound)
+            };
             pose.e = es[0];
             pose.inter = es[1] + es[2];
             pose.intra = es[3] + es[4] + es[5];
@@ -656,6 +1046,7 @@ impl Vina {
             pose.unbound = es[7];
             pose.total = pose.inter + pose.intra;
         }
+        let mut unique: OutputContainer = entries.into_iter().map(|(pose, _)| pose).collect();
         unique.sort_by(crate::conf::output_compare);
         let mut reference = self.model.clone();
         reference.set(&unique[0].c);
@@ -710,13 +1101,16 @@ impl Vina {
             _ => Err("Metal requires Vina affinity maps".into()),
         }
     }
-    pub fn get_poses(&self, how_many: usize, energy_range: Fl) -> Result<String, String> {
+    fn validate_pose_query(&self, how_many: usize, energy_range: Fl) -> Result<Fl, String> {
         if how_many == 0 || !energy_range.is_finite() || energy_range < 0.0 {
             return Err(
                 "Pose count must be positive and energy range finite and nonnegative".into(),
             );
         }
-        let best = self.poses.first().ok_or("Docking has not been run")?.e;
+        Ok(self.poses.first().ok_or("Docking has not been run")?.e)
+    }
+    pub fn get_poses(&self, how_many: usize, energy_range: Fl) -> Result<String, String> {
+        let best = self.validate_pose_query(how_many, energy_range)?;
         let mut model = self.model.clone();
         let mut text = String::new();
         for (i, pose) in self
@@ -748,9 +1142,8 @@ impl Vina {
         how_many: usize,
         energy_range: Fl,
     ) -> Result<Vec<Vec<Fl>>, String> {
-        self.get_poses(how_many, energy_range)?;
+        let best = self.validate_pose_query(how_many, energy_range)?;
         let mut model = self.model.clone();
-        let best = self.poses[0].e;
         Ok(self
             .poses
             .iter()
@@ -775,8 +1168,7 @@ impl Vina {
         how_many: usize,
         energy_range: Fl,
     ) -> Result<Vec<[Fl; 5]>, String> {
-        self.get_poses(how_many, energy_range)?;
-        let best = self.poses[0].e;
+        let best = self.validate_pose_query(how_many, energy_range)?;
         Ok(self
             .poses
             .iter()
@@ -805,22 +1197,6 @@ impl Vina {
         }
         Ok((center, size))
     }
-}
-fn optimize_model<G: IGrid<Model>>(
-    model: &mut Model,
-    p: &PrecalculateByAtom,
-    grid: &G,
-    out: &mut OutputType,
-    steps: u32,
-) {
-    let mut adapter = SearchModel::new(model.clone(), p, grid);
-    let mut gradient = Change::new(&model.get_size());
-    QuasiNewton {
-        max_steps: steps,
-        average_required_improvement: 0.0,
-    }
-    .optimize(&mut adapter, out, &mut gradient, AUTHENTIC, &mut 0);
-    *model = adapter.model;
 }
 
 /// Prints a phase's wall time to stderr when `RUSTDOCK_TIMING` is set.
@@ -943,5 +1319,165 @@ mod performance_equivalence_tests {
             poses.push(v.get_poses(4, 3.0).unwrap());
         }
         assert_eq!(poses[0], poses[1]);
+    }
+
+    #[test]
+    fn precision_defaults_to_exact_and_updates() {
+        let mut v = Vina::new("vina", 1, 42, false).unwrap();
+        assert_eq!(v.precision, SearchPrecision::Exact);
+        v.set_precision(SearchPrecision::Fast);
+        assert_eq!(v.precision, SearchPrecision::Fast);
+    }
+
+    #[test]
+    fn pose_query_validation_without_formatting() {
+        let mut v = engine(1);
+        assert!(v.get_poses_energies(3, 3.0).is_err());
+        assert!(v.get_poses_coordinates(3, 3.0).is_err());
+        v.global_search(2, 3, 1.0, 1500).unwrap();
+        assert!(v.get_poses_energies(0, 3.0).is_err());
+        assert!(v.get_poses_coordinates(1, -1.0).is_err());
+        assert!(v.get_poses_energies(1, f64::NAN).is_err());
+        let energies = v.get_poses_energies(3, 100.0).unwrap();
+        let coords = v.get_poses_coordinates(3, 100.0).unwrap();
+        assert_eq!(energies.len(), coords.len());
+        assert!(!energies.is_empty());
+    }
+
+    #[test]
+    fn ensure_vina_maps_reuses_and_incrementally_populates_new_types() {
+        let center = Vec3::new(15.19, 53.903, 16.917);
+        let size = Vec3::new(20.0, 20.0, 20.0);
+        let lig_text = std::fs::read_to_string(fixture("1iep_ligand.pdbqt")).unwrap();
+        let atom_line = lig_text
+            .lines()
+            .find(|l| l.starts_with("ATOM"))
+            .expect("ligand atom line");
+        let make_single =
+            |kind: &str| format!("ROOT\n{}{kind}\nENDROOT\nTORSDOF 0\n", &atom_line[..77]);
+        let lig_c = make_single("C");
+        let lig_cl = make_single("Cl");
+
+        // Incremental reuse across C -> Cl on the same box.
+        let mut reused = Vina::new("vina", 2, 42, false).unwrap();
+        reused
+            .set_receptor(&fixture("1iep_receptor.pdbqt"), "")
+            .unwrap();
+        reused.set_ligand_from_string(&lig_c).unwrap();
+        reused.ensure_vina_maps(center, size, 0.375, false).unwrap();
+        let score_c_reused = reused.score().unwrap();
+        let c_map_before = reused
+            .metal_grid()
+            .unwrap()
+            .grid_for_type(crate::atom_constants::XS_TYPE_C_H)
+            .unwrap()
+            .clone();
+        assert!(reused
+            .metal_grid()
+            .unwrap()
+            .grid_for_type(crate::atom_constants::XS_TYPE_CL_H)
+            .is_none());
+
+        // Switching to Cl must NOT error on computed maps, and ensure_vina_maps populates Cl
+        // while keeping the existing C map untouched and bit-identical.
+        reused.set_ligand_from_string(&lig_cl).unwrap();
+        reused.ensure_vina_maps(center, size, 0.375, false).unwrap();
+        let score_cl_reused = reused.score().unwrap();
+        assert_eq!(
+            reused
+                .metal_grid()
+                .unwrap()
+                .grid_for_type(crate::atom_constants::XS_TYPE_C_H)
+                .unwrap(),
+            &c_map_before
+        );
+        assert!(reused
+            .metal_grid()
+            .unwrap()
+            .grid_for_type(crate::atom_constants::XS_TYPE_CL_H)
+            .is_some());
+
+        // Compare bitwise against fresh Vina instances.
+        let mut fresh_c = Vina::new("vina", 1, 42, false).unwrap();
+        fresh_c
+            .set_receptor(&fixture("1iep_receptor.pdbqt"), "")
+            .unwrap();
+        fresh_c.set_ligand_from_string(&lig_c).unwrap();
+        fresh_c
+            .compute_vina_maps(center, size, 0.375, false)
+            .unwrap();
+        assert_eq!(
+            score_c_reused.map(f64::to_bits),
+            fresh_c.score().unwrap().map(f64::to_bits)
+        );
+
+        let mut fresh_cl = Vina::new("vina", 1, 42, false).unwrap();
+        fresh_cl
+            .set_receptor(&fixture("1iep_receptor.pdbqt"), "")
+            .unwrap();
+        fresh_cl.set_ligand_from_string(&lig_cl).unwrap();
+        fresh_cl
+            .compute_vina_maps(center, size, 0.375, false)
+            .unwrap();
+        assert_eq!(
+            score_cl_reused.map(f64::to_bits),
+            fresh_cl.score().unwrap().map(f64::to_bits)
+        );
+
+        // Changing box dimensions triggers clean recomputation.
+        let small = Vec3::new(10.0, 10.0, 10.0);
+        reused
+            .ensure_vina_maps(center, small, 0.375, false)
+            .unwrap();
+        assert!(reused
+            .metal_grid()
+            .unwrap()
+            .grid_for_type(crate::atom_constants::XS_TYPE_C_H)
+            .is_none());
+        assert!(reused
+            .metal_grid()
+            .unwrap()
+            .grid_for_type(crate::atom_constants::XS_TYPE_CL_H)
+            .is_some());
+    }
+
+    #[test]
+    fn loaded_maps_still_reject_missing_ligand_atom_types() {
+        let center = Vec3::new(15.19, 53.903, 16.917);
+        let size = Vec3::new(12.0, 12.0, 12.0);
+        let lig_text = std::fs::read_to_string(fixture("1iep_ligand.pdbqt")).unwrap();
+        let atom_line = lig_text
+            .lines()
+            .find(|l| l.starts_with("ATOM"))
+            .expect("ligand atom line");
+        let lig_c = format!("ROOT\n{}C\nENDROOT\nTORSDOF 0\n", &atom_line[..77]);
+        let lig_cl = format!("ROOT\n{}Cl\nENDROOT\nTORSDOF 0\n", &atom_line[..77]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustdock-loaded-map-check-{}-{}",
+            std::process::id(),
+            auto_seed()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let prefix = dir.join("rec").to_str().unwrap().to_string();
+
+        let mut writer = Vina::new("vina", 1, 42, true).unwrap();
+        writer
+            .set_receptor(&fixture("1iep_receptor.pdbqt"), "")
+            .unwrap();
+        writer.set_ligand_from_string(&lig_c).unwrap();
+        writer.compute_vina_maps(center, size, 0.375, true).unwrap();
+        writer.write_maps(&prefix).unwrap();
+
+        let mut loaded = Vina::new("vina", 1, 42, true).unwrap();
+        loaded.load_maps(&prefix).unwrap();
+        assert!(loaded.has_loaded_maps());
+        assert!(loaded.set_ligand_from_string(&lig_c).is_ok());
+        assert!(loaded
+            .set_ligand_from_string(&lig_cl)
+            .unwrap_err()
+            .contains("Loaded maps do not cover all ligand atom types"));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

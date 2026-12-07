@@ -55,9 +55,6 @@ version = "0.1.0"
 [[package]]
 name = "rustdock-vina-split"
 version = "0.1.0"
-dependencies = [
- "rustdock-vina-core",
-]
 
 [[package]]
 name = "serde"

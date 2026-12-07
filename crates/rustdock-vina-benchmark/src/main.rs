@@ -42,6 +42,7 @@ fn child_args(o: &Options, mode: &str, seed: i32, out: &Path) -> Vec<String> {
         if KEYS.contains(&key.as_str())
             || ["config", "metal", "seed", "out"].contains(&key.as_str())
             || mode != "on" && ["lanes", "steps", "local-steps"].contains(&key.as_str())
+            || mode == "vina" && key == "precision"
         {
             continue;
         }
@@ -143,7 +144,7 @@ fn metric(value: &Value) -> String {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut o = parse(args)?;
     if args.is_empty() || flag(&o, "help") {
-        println!("Usage: vina-benchmark --receptor FILE --ligand FILE --config FILE [normal docking options]\n  --reference-vina FILE Official AutoDock Vina executable\n                       [../vina-multicore-benchmark/bin/vina]\n  --engine FILE        Docking binary [vina beside this executable]\n  --trials N           Trials per backend [3]; paired seed = seed + trial index\n  --backends MODES     Comma-separated vina, off/cpu, on, auto [vina,off,on]\n  --metal off|on|auto   Select one backend instead of --backends\n  --benchmark-dir DIR  New output directory [benchmark-results]\n  --seed N             First seed [20260717]; must be positive\n  --manifest FILE      Run each pair in a benchmark manifest\n  --limit N            First N manifest cases [all]\n  --check              Validate inputs without docking\nGPU controls apply only to on. CPU and metal off are the same backend.\nOfficial comparisons with a receptor generate maps per run for all backends.\nEach run uses a fresh process. Outputs: poses, logs, results.csv and summary.json.\nNo fallback for on; auto records the actual backend. Existing output directories are never overwritten.");
+        println!("Usage: vina-benchmark --receptor FILE --ligand FILE --config FILE [normal docking options]\n  --reference-vina FILE Official AutoDock Vina executable\n                       [../vina-multicore-benchmark/bin/vina]\n  --engine FILE        Docking binary [vina beside this executable]\n  --trials N           Trials per backend [3]; paired seed = seed + trial index\n  --backends MODES     Comma-separated vina, off/cpu, on, auto [vina,off,on]\n  --metal off|on|auto   Select one backend instead of --backends\n  --precision MODE     Rust search precision: exact or fast [exact]\n  --benchmark-dir DIR  New output directory [benchmark-results]\n  --seed N             First seed [20260717]; must be positive\n  --manifest FILE      Run each pair in a benchmark manifest\n  --limit N            First N manifest cases [all]\n  --check              Validate inputs without docking\nGPU controls apply only to on. CPU and metal off are the same backend.\nOfficial comparisons with a receptor generate maps per run for all backends.\nEach run uses a fresh process. Outputs: poses, logs, results.csv and summary.json.\nNo fallback for on; auto records the actual backend. Existing output directories are never overwritten.");
         return Ok(());
     }
     let trials: u32 = number(&o, "trials", "3")?;
@@ -155,6 +156,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("Choose --metal or --backends".into());
     }
     let backends = modes(&o)?;
+    let precision = value(&o, "precision", "exact").to_owned();
+    if !["exact", "fast"].contains(&precision.as_str()) {
+        return Err("--precision must be exact or fast".into());
+    }
     let baseline_mode = if backends.iter().any(|m| m == "vina") {
         "vina"
     } else {
@@ -392,6 +397,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .join(", "),
     );
     display.field("Baseline", backend_label(baseline_mode));
+    display.field("Precision", &precision);
     if let Some((path, version)) = &reference {
         display.field("Official Vina", version);
         display.field("Reference binary", path.display());
@@ -483,11 +489,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 delta.map_or(String::new(), |n| n.to_string()),
                 rmsd.map_or(String::new(), |n| n.to_string())
             ));
-            records.push(json!({"trial":trial+1,"requested_backend":mode,"actual_backend":actual,"seed":seed,"seconds":seconds,"best_affinity":score,"baseline_backend":baseline_mode,"speedup_vs_baseline":speedup,"score_delta":delta,"rmsd":rmsd,"score_delta_vs_off":if baseline_mode == "off" {delta} else {None},"rmsd_vs_off":if baseline_mode == "off" {rmsd} else {None},"binary":binary,"command_args":arguments}));
+            let run_precision = if mode == "vina" {
+                Value::Null
+            } else {
+                json!(precision)
+            };
+            records.push(json!({"trial":trial+1,"requested_backend":mode,"actual_backend":actual,"precision":run_precision,"seed":seed,"seconds":seconds,"best_affinity":score,"baseline_backend":baseline_mode,"speedup_vs_baseline":speedup,"score_delta":delta,"rmsd":rmsd,"score_delta_vs_off":if baseline_mode == "off" {delta} else {None},"rmsd_vs_off":if baseline_mode == "off" {rmsd} else {None},"binary":binary,"command_args":arguments}));
             fs::write(dir.join("results.csv"), &csv).map_err(|e| e.to_string())?;
             fs::write(
                 dir.join("summary.json"),
-                serde_json::to_string_pretty(&json!({"settings":o,"reference":reference.as_ref().map(|(path,version)|json!({"path":path,"version":version})),"baseline_backend":baseline_mode,"runs":records}))
+                serde_json::to_string_pretty(&json!({"settings":o,"precision":precision,"reference":reference.as_ref().map(|(path,version)|json!({"path":path,"version":version})),"baseline_backend":baseline_mode,"runs":records}))
                     .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
@@ -640,6 +651,36 @@ mod tests {
         assert!(args.contains(&"--no_refine".into()));
         assert!(args.contains(&"--seed".into()));
         assert!(args.contains(&"42".into()));
+    }
+
+    #[test]
+    fn precision_forwards_to_rust_and_skips_official_vina() {
+        let o = parse(
+            &[
+                "--reference-vina",
+                "official",
+                "--backends",
+                "vina,off,on",
+                "--precision",
+                "fast",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let official = child_args(&o, "vina", 42, Path::new("pose.pdbqt"));
+        assert!(!official.contains(&"--precision".into()));
+        let cpu = child_args(&o, "off", 42, Path::new("pose.pdbqt"));
+        assert!(cpu.windows(2).any(|w| w == ["--precision", "fast"]));
+        let metal = child_args(&o, "on", 42, Path::new("pose.pdbqt"));
+        assert!(metal.windows(2).any(|w| w == ["--precision", "fast"]));
+        assert!(run(&[
+            "--precision".into(),
+            "approx".into(),
+            "--backends".into(),
+            "off".into()
+        ])
+        .unwrap_err()
+        .contains("--precision"));
     }
 
     #[test]

@@ -26,7 +26,7 @@ class Vina:
     def __exit__(self, exc_type, exc_value, traceback):
         self.close()
 
-    def __init__(self, sf_name='vina', cpu=0, seed=0, no_refine=False, verbosity=1):
+    def __init__(self, sf_name='vina', cpu=0, seed=0, no_refine=False, verbosity=1, precision='exact'):
         """Initialize a Vina object.
 
         Args:
@@ -37,13 +37,21 @@ class Vina:
                 (instead of precalculated grids) for: (1) local optimization and scoring after docking,
                 (2) --local_only jobs, and (3) --score_only jobs (default: False)
             verbosity (int): verbosity 0: not output, 1: normal, 2: verbose (default: 1; some output)
+            precision (str): Search precision mode ('exact' or 'fast') (default: 'exact')
 
         """
         sf_name = sf_name.lower()
         if not sf_name in ('vina', 'vinardo', 'ad4'):
             raise ValueError('Error: Scoring function %s not recognized. (only vina, vinardo or ad4)' % sf_name)
 
-        self._vina = _Vina(sf_name, cpu, seed, verbosity, no_refine)
+        if not isinstance(precision, str):
+            raise ValueError('Error: Precision must be exact or fast.')
+        precision = precision.lower()
+        if precision not in ('exact', 'fast'):
+            raise ValueError('Error: Precision %s not recognized. (only exact or fast)' % precision)
+
+        self._vina = _Vina(sf_name, cpu, seed, verbosity, no_refine, precision=precision)
+        self._precision = precision
 
         self._sf_name = sf_name
         if sf_name == 'vina':
@@ -80,6 +88,7 @@ class Vina:
             info += "Ligand: %s\n" % self._ligands
 
         info += "Scoring function: %s\n" % self._sf_name
+        info += "Precision: %s\n" % self._precision
         info += "Weights: %s\n" % " ".join(["%.6f" % i for i in self._weights])
         info += "No refinement with receptor atoms: %s\n" % self._no_refine
 
@@ -123,6 +132,7 @@ class Vina:
         info['flex_receptor'] = self._flex_receptor
         info['ligands'] = self._ligands
         info['scoring_function'] = self._sf_name
+        info['precision'] = self._precision
         info['weights'] = self._weights
         info['no_refine'] = self._no_refine
         info['box_center'] = self._center
@@ -215,6 +225,21 @@ class Vina:
             self._vina.set_ligand_from_string(pdbqt_string)
 
         self._ligands = pdbqt_string
+
+    def set_precision(self, precision='exact'):
+        """Set search precision mode ('exact' or 'fast').
+
+        Args:
+            precision (str): Search precision mode ('exact' or 'fast') (default: 'exact')
+
+        """
+        if not isinstance(precision, str):
+            raise ValueError('Error: Precision must be exact or fast.')
+        precision = precision.lower()
+        if precision not in ('exact', 'fast'):
+            raise ValueError('Error: Precision %s not recognized. (only exact or fast)' % precision)
+        self._vina.set_precision(precision)
+        self._precision = precision
 
     def set_weights(self, weights):
         """Set potential weights for vina, vinardo or ad4 scoring function.

@@ -8,7 +8,7 @@ import threading
 
 
 class Vina:
-    def __init__(self, sf_name, cpu, seed, verbosity, no_refine):
+    def __init__(self, sf_name, cpu, seed, verbosity, no_refine, precision="exact"):
         root = Path(__file__).resolve().parents[2]
         candidates = [
             os.environ.get("RUSTDOCK_VINA_SERVER"),
@@ -23,9 +23,14 @@ class Vina:
         self._process = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         try:
             self._call("new", sf_name, cpu, seed, verbosity, no_refine)
+            if precision != "exact":
+                self._call("set_precision", precision)
         except Exception:
             self.close()
             raise
+
+    def set_precision(self, precision):
+        return self._call("set_precision", precision)
 
     def _call(self, method, *args):
         payload = json.dumps({"method": method, "args": args}, allow_nan=False)

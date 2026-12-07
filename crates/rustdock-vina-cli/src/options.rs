@@ -21,6 +21,7 @@ pub const VALUES: &[&str] = &[
     "manifest",
     "limit",
     "metal",
+    "precision",
     "lanes",
     "steps",
     "local-steps",

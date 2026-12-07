@@ -1,5 +1,5 @@
 use rustdock_vina_cli::options::{flag, number, parse, value, Options, VALUES};
-use rustdock_vina_core::{common::Vec3, vina::Vina};
+use rustdock_vina_core::{common::Vec3, precision::SearchPrecision, vina::Vina};
 use std::path::Path;
 mod metal;
 use rustdock_vina_cli::output;
@@ -89,6 +89,7 @@ fn run_case(
         display.field("Ligand", ligand);
     }
     display.field("Scoring", value(o, "scoring", "vina"));
+    display.field("Precision", engine.precision);
     display.field("Seed", engine.seed);
     display.field("CPU threads", engine.cpu);
     if !["score_only", "local_only", "randomize_only"]
@@ -118,8 +119,10 @@ fn run_case(
     display.stage("Preparing ligand topology…");
     engine.set_ligands_from_files(ligands)?;
     if !value(o, "maps", "").is_empty() {
-        display.stage("Loading affinity maps…");
-        engine.load_maps(value(o, "maps", ""))?;
+        if !engine.has_loaded_maps() {
+            display.stage("Loading affinity maps…");
+            engine.load_maps(value(o, "maps", ""))?;
+        }
     } else {
         let (center, size) =
             if flag(o, "autobox") || flag(o, "score_only") && !o.contains_key("center_x") {
@@ -156,7 +159,7 @@ fn run_case(
             format!("{:.3} × {:.3} × {:.3} Å", size[0], size[1], size[2]),
         );
         display.stage("Computing affinity maps…");
-        engine.compute_vina_maps(
+        engine.ensure_vina_maps(
             center,
             size,
             number(o, "spacing", "0.375")?,
@@ -260,6 +263,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if !["on", "off", "auto"].contains(&value(&o, "metal", "off")) {
         return Err("--metal must be on, off or auto".into());
     }
+    let precision: SearchPrecision = value(&o, "precision", "exact").parse()?;
     if value(&o, "metal", "off") == "on"
         && ["score_only", "local_only", "randomize_only"]
             .iter()
@@ -290,6 +294,7 @@ Inputs
 
 Search
   --scoring vina|vinardo|ad4   Scoring function [vina]
+  --precision exact|fast       Search precision [exact]
   --metal off|on|auto          CPU, require GPU, or automatic fallback [off]
   --exhaustiveness N          Search effort [8]; higher searches longer
   --num_modes N               Maximum poses to return [9]
@@ -361,6 +366,7 @@ Terminal colors are automatic; set NO_COLOR to disable them."#
         number(&o, "seed", "0")?,
         flag(&o, "no_refine"),
     )?;
+    engine.set_precision(precision);
     engine.set_weights(weights(&o, scoring)?)?;
     let rigid = value(&o, "receptor", "");
     let flex = value(&o, "flex", "");
@@ -402,12 +408,9 @@ Terminal colors are automatic; set NO_COLOR to disable them."#
                 return Err("Batch ligand basenames collide".into());
             }
         }
+        let batch_seed = engine.seed;
         for path in paths {
-            engine = Vina::new(scoring, engine.cpu, engine.seed, flag(&o, "no_refine"))?;
-            engine.set_weights(weights(&o, scoring)?)?;
-            if !rigid.is_empty() || !flex.is_empty() {
-                engine.set_receptor(rigid, flex)?;
-            }
+            engine.seed = batch_seed;
             let name = Path::new(&path).file_stem().unwrap().to_string_lossy();
             let out = dir.join(format!("{name}_out.pdbqt"));
             run_case(&mut engine, &o, &[path], &out.to_string_lossy())?;
@@ -500,5 +503,113 @@ mod tests {
         assert!(flag(&o, "score_only"));
         assert!(parse(&["--unknown".into(), "x".into()]).is_err());
         assert!(parse(&["--receptor".into()]).is_err());
+    }
+    #[test]
+    fn precision_flag_validates_modes() {
+        for mode in ["exact", "fast"] {
+            let o = parse(&["--precision".into(), mode.into()]).unwrap();
+            assert_eq!(value(&o, "precision", "exact"), mode);
+        }
+        assert!(run(&["--precision".into(), "medium".into()])
+            .unwrap_err()
+            .contains("exact or fast"));
+    }
+    #[test]
+    fn batch_mode_reuses_maps_and_matches_single_ligand_output() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../reference/example/basic_docking/solution");
+        let receptor = root.join("1iep_receptor.pdbqt");
+        let lig_src = std::fs::read_to_string(root.join("1iep_ligand.pdbqt")).unwrap();
+        let atom_line = lig_src
+            .lines()
+            .find(|l| l.starts_with("ATOM"))
+            .expect("ligand atom line");
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustdock-batch-parity-{}-{}",
+            std::process::id(),
+            rustdock_vina_core::random::auto_seed()
+        ));
+        let batch_dir = dir.join("batch_out");
+        let single_dir = dir.join("single_out");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        std::fs::create_dir_all(&single_dir).unwrap();
+
+        let lig_c = dir.join("lig_c.pdbqt");
+        let lig_cl = dir.join("lig_cl.pdbqt");
+        let lig_c2 = dir.join("lig_c2.pdbqt");
+        std::fs::write(
+            &lig_c,
+            format!("ROOT\n{}C\nENDROOT\nTORSDOF 0\n", &atom_line[..77]),
+        )
+        .unwrap();
+        std::fs::write(
+            &lig_cl,
+            format!("ROOT\n{}Cl\nENDROOT\nTORSDOF 0\n", &atom_line[..77]),
+        )
+        .unwrap();
+        std::fs::write(
+            &lig_c2,
+            format!("ROOT\n{}C\nENDROOT\nTORSDOF 0\n", &atom_line[..77]),
+        )
+        .unwrap();
+
+        let common = vec![
+            "--receptor".to_string(),
+            receptor.to_string_lossy().into_owned(),
+            "--center_x".into(),
+            "15.19".into(),
+            "--center_y".into(),
+            "53.903".into(),
+            "--center_z".into(),
+            "16.917".into(),
+            "--size_x".into(),
+            "14.0".into(),
+            "--size_y".into(),
+            "14.0".into(),
+            "--size_z".into(),
+            "14.0".into(),
+            "--exhaustiveness".into(),
+            "2".into(),
+            "--num_modes".into(),
+            "2".into(),
+            "--max_evals".into(),
+            "200".into(),
+            "--seed".into(),
+            "42".into(),
+            "--cpu".into(),
+            "2".into(),
+            "--verbosity".into(),
+            "0".into(),
+        ];
+
+        let mut batch_args = common.clone();
+        batch_args.extend([
+            "--batch".into(),
+            lig_c.to_string_lossy().into_owned(),
+            lig_cl.to_string_lossy().into_owned(),
+            lig_c2.to_string_lossy().into_owned(),
+            "--dir".into(),
+            batch_dir.to_string_lossy().into_owned(),
+        ]);
+        run(&batch_args).unwrap();
+
+        for (name, lig) in [("lig_c", &lig_c), ("lig_cl", &lig_cl), ("lig_c2", &lig_c2)] {
+            let single_out = single_dir.join(format!("{name}_out.pdbqt"));
+            let mut single_args = common.clone();
+            single_args.extend([
+                "--ligand".into(),
+                lig.to_string_lossy().into_owned(),
+                "--out".into(),
+                single_out.to_string_lossy().into_owned(),
+            ]);
+            run(&single_args).unwrap();
+            let batch_text =
+                std::fs::read_to_string(batch_dir.join(format!("{name}_out.pdbqt"))).unwrap();
+            let single_text = std::fs::read_to_string(&single_out).unwrap();
+            assert_eq!(batch_text, single_text, "mismatch for {name}");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
