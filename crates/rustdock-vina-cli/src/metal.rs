@@ -79,6 +79,7 @@ pub fn dock(
     verbosity: u32,
     controls: Controls,
 ) -> Result<(), String> {
+    let fast_math = engine.precision.is_fast() || default_fast_math();
     dock_with_fast_math(
         engine,
         exhaustiveness,
@@ -87,7 +88,7 @@ pub fn dock(
         max_evals,
         verbosity,
         controls,
-        default_fast_math(),
+        fast_math,
     )
 }
 
