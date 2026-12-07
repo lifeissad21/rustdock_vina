@@ -1,9 +1,11 @@
 use crate::atom::Atom;
 use crate::common::{cross_product, Fl, Mat3, Vec3, EPSILON_FL, ZERO_VEC};
-use crate::conf::{LigandChange, LigandConf, ResidueChange, ResidueConf, RigidChange};
+use crate::conf::{
+    Change, Conf, LigandChange, LigandConf, ResidueChange, ResidueConf, RigidChange,
+};
 use crate::quaternion::{angle_axis_to_quaternion, quaternion_to_r3, Quaternion, QT_IDENTITY};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     origin: Vec3,
     orientation_m: Mat3,
@@ -11,6 +13,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[inline(always)]
     pub fn new(origin: Vec3) -> Self {
         Self {
             origin,
@@ -19,26 +22,41 @@ impl Frame {
         }
     }
 
+    #[inline(always)]
+    pub fn from_origin_orientation(origin: Vec3, orientation_q: Quaternion) -> Self {
+        Self {
+            origin,
+            orientation_m: quaternion_to_r3(orientation_q),
+            orientation_q,
+        }
+    }
+
+    #[inline(always)]
     pub fn local_to_lab(&self, local_coords: Vec3) -> Vec3 {
         self.origin + self.orientation_m.mul_vec(local_coords)
     }
 
+    #[inline(always)]
     pub fn local_to_lab_direction(&self, local_direction: Vec3) -> Vec3 {
         self.orientation_m.mul_vec(local_direction)
     }
 
+    #[inline(always)]
     pub fn orientation(&self) -> Quaternion {
         self.orientation_q
     }
 
+    #[inline(always)]
     pub fn origin(&self) -> Vec3 {
         self.origin
     }
 
+    #[inline(always)]
     fn set_origin(&mut self, origin: Vec3) {
         self.origin = origin;
     }
 
+    #[inline(always)]
     fn set_orientation(&mut self, q: Quaternion) {
         self.orientation_q = q;
         self.orientation_m = quaternion_to_r3(q);
@@ -589,6 +607,399 @@ where
     tree.transform_ranges(&mut f);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatNodeKind {
+    LigandRoot,
+    LigandSegment,
+    ResidueRoot,
+    ResidueSegment,
+}
+
+/// One node of the flattened pre-order torsion tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlatSegment {
+    pub kind: FlatNodeKind,
+    pub owner_idx: u32,
+    pub parent_idx: u32,
+    pub atom_begin: u32,
+    pub atom_end: u32,
+    pub torsion_idx: u32,
+    pub relative_origin: Vec3,
+    pub relative_axis: Vec3,
+    child_begin: u32,
+    child_end: u32,
+}
+
+/// Per-node runtime frame and lab-space torsion axis scratch entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlatFrame {
+    pub frame: Frame,
+    pub axis: Vec3,
+}
+
+/// Skipped (inactive) movable atom retained only so a full `Model` can reconstruct
+/// hydrogen coordinates after optimization when needed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InactiveAtom {
+    pub node_idx: u32,
+    pub model_atom_idx: u32,
+    pub local_coords: Vec3,
+}
+
+/// Compiled pre-order representation of all ligand and flexible-residue torsion trees.
+///
+/// Forward kinematics (`set_conf`) executes as a single flat forward loop with zero
+/// recursion, zero `&mut dyn Iterator`, and zero `Frame::clone()`. Backward force/torque
+/// accumulation (`write_derivatives`) executes as a single flat reverse loop accumulating
+/// direct children in original forward sibling order for 100% bit-exact parity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatKinematics {
+    pub segments: Vec<FlatSegment>,
+    pub local_coords: Vec<Vec3>,
+    children: Vec<u32>,
+    pub ligand_root_nodes: Vec<u32>,
+    pub inactive_atoms: Vec<InactiveAtom>,
+    num_ligands: usize,
+    num_flex: usize,
+}
+
+impl FlatKinematics {
+    /// Compiles ligand and flexible-residue trees into flat pre-order arrays,
+    /// keeping only atoms marked `true` in `is_active` inside the active search
+    /// coordinate range (`0..num_active_movable`).
+    ///
+    /// Preserves the exact ascending atom order of `0..num_movable_atoms`, so every
+    /// node's original `AtomRange` maps to a contiguous sub-range `atom_begin..atom_end`.
+    pub fn compile(
+        ligands: &[&FlexibleBody],
+        flex: &[&MainBranch],
+        atoms: &[Atom],
+        num_movable_atoms: usize,
+        is_active: &[bool],
+    ) -> Self {
+        assert_eq!(is_active.len(), num_movable_atoms);
+        assert!(num_movable_atoms <= atoms.len());
+
+        let mut prefix = Vec::with_capacity(num_movable_atoms + 1);
+        prefix.push(0u32);
+        let mut local_coords = Vec::new();
+        for i in 0..num_movable_atoms {
+            if is_active[i] {
+                local_coords.push(atoms[i].coords);
+            }
+            prefix.push(u32::try_from(local_coords.len()).expect("active atom count fits u32"));
+        }
+
+        let mut builder = FlatKinematics {
+            segments: Vec::new(),
+            local_coords,
+            children: Vec::new(),
+            ligand_root_nodes: Vec::with_capacity(ligands.len()),
+            inactive_atoms: Vec::new(),
+            num_ligands: ligands.len(),
+            num_flex: flex.len(),
+        };
+
+        for (lig_idx, body) in ligands.iter().enumerate() {
+            let root_idx = builder.segments.len();
+            builder
+                .ligand_root_nodes
+                .push(u32::try_from(root_idx).expect("node index fits u32"));
+            let range = body.node.atom_frame.range;
+            builder.record_inactive(root_idx, range, atoms, is_active);
+            builder.segments.push(FlatSegment {
+                kind: FlatNodeKind::LigandRoot,
+                owner_idx: u32::try_from(lig_idx).expect("ligand index fits u32"),
+                parent_idx: u32::MAX,
+                atom_begin: prefix[range.begin],
+                atom_end: prefix[range.end],
+                torsion_idx: u32::MAX,
+                relative_origin: body.node.atom_frame.frame.origin(),
+                relative_axis: ZERO_VEC,
+                child_begin: 0,
+                child_end: 0,
+            });
+            let mut next_torsion = 0u32;
+            builder.compile_branches(
+                &body.children,
+                root_idx,
+                FlatNodeKind::LigandSegment,
+                u32::try_from(lig_idx).expect("ligand index fits u32"),
+                &mut next_torsion,
+                atoms,
+                is_active,
+                &prefix,
+            );
+        }
+
+        for (flex_idx, branch) in flex.iter().enumerate() {
+            let root_idx = builder.segments.len();
+            let range = branch.node.axis_frame.atom_frame.range;
+            builder.record_inactive(root_idx, range, atoms, is_active);
+            builder.segments.push(FlatSegment {
+                kind: FlatNodeKind::ResidueRoot,
+                owner_idx: u32::try_from(flex_idx).expect("residue index fits u32"),
+                parent_idx: u32::MAX,
+                atom_begin: prefix[range.begin],
+                atom_end: prefix[range.end],
+                torsion_idx: 0,
+                relative_origin: branch.node.axis_frame.atom_frame.frame.origin(),
+                relative_axis: branch.node.axis_frame.axis,
+                child_begin: 0,
+                child_end: 0,
+            });
+            let mut next_torsion = 1u32;
+            builder.compile_branches(
+                &branch.children,
+                root_idx,
+                FlatNodeKind::ResidueSegment,
+                u32::try_from(flex_idx).expect("residue index fits u32"),
+                &mut next_torsion,
+                atoms,
+                is_active,
+                &prefix,
+            );
+        }
+
+        builder
+    }
+
+    pub fn compile_all(
+        ligands: &[&FlexibleBody],
+        flex: &[&MainBranch],
+        atoms: &[Atom],
+        num_movable_atoms: usize,
+    ) -> Self {
+        let is_active = vec![true; num_movable_atoms];
+        Self::compile(ligands, flex, atoms, num_movable_atoms, &is_active)
+    }
+
+    fn record_inactive(
+        &mut self,
+        node_idx: usize,
+        range: AtomRange,
+        atoms: &[Atom],
+        is_active: &[bool],
+    ) {
+        let node_idx = u32::try_from(node_idx).expect("node index fits u32");
+        for i in range.begin..range.end {
+            if !is_active[i] {
+                self.inactive_atoms.push(InactiveAtom {
+                    node_idx,
+                    model_atom_idx: u32::try_from(i).expect("atom index fits u32"),
+                    local_coords: atoms[i].coords,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_branches(
+        &mut self,
+        branches: &[Branch],
+        parent_idx: usize,
+        kind: FlatNodeKind,
+        owner_idx: u32,
+        next_torsion: &mut u32,
+        atoms: &[Atom],
+        is_active: &[bool],
+        prefix: &[u32],
+    ) {
+        let mut direct_children = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let idx = self.segments.len();
+            direct_children.push(u32::try_from(idx).expect("node index fits u32"));
+            let torsion_idx = *next_torsion;
+            *next_torsion += 1;
+            let range = branch.node.axis_frame.atom_frame.range;
+            self.record_inactive(idx, range, atoms, is_active);
+            self.segments.push(FlatSegment {
+                kind,
+                owner_idx,
+                parent_idx: u32::try_from(parent_idx).expect("parent index fits u32"),
+                atom_begin: prefix[range.begin],
+                atom_end: prefix[range.end],
+                torsion_idx,
+                relative_origin: branch.node.relative_origin,
+                relative_axis: branch.node.relative_axis,
+                child_begin: 0,
+                child_end: 0,
+            });
+            self.compile_branches(
+                &branch.children,
+                idx,
+                kind,
+                owner_idx,
+                next_torsion,
+                atoms,
+                is_active,
+                prefix,
+            );
+        }
+        let child_begin = u32::try_from(self.children.len()).expect("children offset fits u32");
+        self.children.extend_from_slice(&direct_children);
+        let child_end = u32::try_from(self.children.len()).expect("children offset fits u32");
+        self.segments[parent_idx].child_begin = child_begin;
+        self.segments[parent_idx].child_end = child_end;
+    }
+
+    #[inline(always)]
+    pub fn num_nodes(&self) -> usize {
+        self.segments.len()
+    }
+
+    #[inline(always)]
+    pub fn num_active_atoms(&self) -> usize {
+        self.local_coords.len()
+    }
+
+    pub fn initial_frames(&self) -> Vec<FlatFrame> {
+        self.segments
+            .iter()
+            .map(|seg| FlatFrame {
+                frame: Frame::new(seg.relative_origin),
+                axis: seg.relative_axis,
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub fn set_conf(&self, conf: &Conf, state: &mut [FlatFrame], coords: &mut [Vec3]) {
+        debug_assert_eq!(conf.ligands.len(), self.num_ligands);
+        debug_assert_eq!(conf.flex.len(), self.num_flex);
+        debug_assert_eq!(state.len(), self.segments.len());
+        debug_assert!(self.local_coords.len() <= coords.len());
+
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let frame = match seg.kind {
+                FlatNodeKind::LigandRoot => {
+                    let rigid = &conf.ligands[seg.owner_idx as usize].rigid;
+                    let f = Frame::from_origin_orientation(rigid.position, rigid.orientation);
+                    state[idx] = FlatFrame {
+                        frame: f,
+                        axis: ZERO_VEC,
+                    };
+                    f
+                }
+                FlatNodeKind::LigandSegment => {
+                    let parent = state[seg.parent_idx as usize].frame;
+                    let torsion =
+                        conf.ligands[seg.owner_idx as usize].torsions[seg.torsion_idx as usize];
+                    let origin = parent.local_to_lab(seg.relative_origin);
+                    let axis = parent.local_to_lab_direction(seg.relative_axis);
+                    let mut q = angle_axis_to_quaternion(axis, torsion) * parent.orientation();
+                    q.normalize_approx(1e-6);
+                    let f = Frame::from_origin_orientation(origin, q);
+                    state[idx] = FlatFrame { frame: f, axis };
+                    f
+                }
+                FlatNodeKind::ResidueRoot => {
+                    let torsion = conf.flex[seg.owner_idx as usize].torsions[0];
+                    let q = angle_axis_to_quaternion(seg.relative_axis, torsion);
+                    let f = Frame::from_origin_orientation(seg.relative_origin, q);
+                    state[idx] = FlatFrame {
+                        frame: f,
+                        axis: seg.relative_axis,
+                    };
+                    f
+                }
+                FlatNodeKind::ResidueSegment => {
+                    let parent = state[seg.parent_idx as usize].frame;
+                    let torsion =
+                        conf.flex[seg.owner_idx as usize].torsions[seg.torsion_idx as usize];
+                    let origin = parent.local_to_lab(seg.relative_origin);
+                    let axis = parent.local_to_lab_direction(seg.relative_axis);
+                    let mut q = angle_axis_to_quaternion(axis, torsion) * parent.orientation();
+                    q.normalize_approx(1e-6);
+                    let f = Frame::from_origin_orientation(origin, q);
+                    state[idx] = FlatFrame { frame: f, axis };
+                    f
+                }
+            };
+
+            let begin = seg.atom_begin as usize;
+            let end = seg.atom_end as usize;
+            for a in begin..end {
+                // SAFETY: `end <= self.local_coords.len() <= coords.len()`.
+                let local = unsafe { *self.local_coords.get_unchecked(a) };
+                unsafe { *coords.get_unchecked_mut(a) = frame.local_to_lab(local) };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn sync_inactive_coords(&self, state: &[FlatFrame], model_coords: &mut [Vec3]) {
+        for inactive in &self.inactive_atoms {
+            let frame = state[inactive.node_idx as usize].frame;
+            model_coords[inactive.model_atom_idx as usize] =
+                frame.local_to_lab(inactive.local_coords);
+        }
+    }
+
+    #[inline]
+    pub fn write_derivatives(
+        &self,
+        state: &[FlatFrame],
+        coords: &[Vec3],
+        forces: &[Vec3],
+        node_ft: &mut [ForceTorque],
+        change: &mut Change,
+    ) {
+        debug_assert_eq!(change.ligands.len(), self.num_ligands);
+        debug_assert_eq!(change.flex.len(), self.num_flex);
+        debug_assert_eq!(state.len(), self.segments.len());
+        debug_assert_eq!(node_ft.len(), self.segments.len());
+        debug_assert!(self.local_coords.len() <= coords.len());
+        debug_assert!(self.local_coords.len() <= forces.len());
+
+        for idx in (0..self.segments.len()).rev() {
+            let seg = &self.segments[idx];
+            let origin = state[idx].frame.origin();
+            let mut ft = ForceTorque::default();
+            let begin = seg.atom_begin as usize;
+            let end = seg.atom_end as usize;
+            for a in begin..end {
+                // SAFETY: `end <= self.local_coords.len() <= coords.len(), forces.len()`.
+                let f = unsafe { *forces.get_unchecked(a) };
+                let c = unsafe { *coords.get_unchecked(a) };
+                ft.force += f;
+                ft.torque += cross_product(c - origin, f);
+            }
+
+            let c_begin = seg.child_begin as usize;
+            let c_end = seg.child_end as usize;
+            for &child_u32 in &self.children[c_begin..c_end] {
+                let child_idx = child_u32 as usize;
+                let child_ft = node_ft[child_idx];
+                ft.force += child_ft.force;
+                let r = state[child_idx].frame.origin() - origin;
+                ft.torque += cross_product(r, child_ft.force) + child_ft.torque;
+            }
+            node_ft[idx] = ft;
+
+            match seg.kind {
+                FlatNodeKind::LigandRoot => {
+                    let rigid = &mut change.ligands[seg.owner_idx as usize].rigid;
+                    rigid.position = ft.force;
+                    rigid.orientation = ft.torque;
+                }
+                FlatNodeKind::LigandSegment => {
+                    change.ligands[seg.owner_idx as usize].torsions[seg.torsion_idx as usize] =
+                        ft.torque.dot(state[idx].axis);
+                }
+                FlatNodeKind::ResidueRoot => {
+                    change.flex[seg.owner_idx as usize].torsions[0] =
+                        ft.torque.dot(state[idx].axis);
+                }
+                FlatNodeKind::ResidueSegment => {
+                    change.flex[seg.owner_idx as usize].torsions[seg.torsion_idx as usize] =
+                        ft.torque.dot(state[idx].axis);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +1084,204 @@ mod tests {
             &Frame::new(Vec3::new(1.0, 0.0, 0.0)),
         )));
         assert_eq!(count_torsions(&body), 2);
+    }
+
+    #[test]
+    fn flat_kinematics_matches_recursive_trees_bitwise_with_skipped_atoms() {
+        use crate::conf::{ConfSize, ResidueConf};
+        use crate::random::Rng64;
+
+        // 10 movable atoms:
+        // Ligand root: 0..3 (atom 1 inactive hydrogen)
+        // Ligand child A: 3..5 (atom 4 inactive hydrogen)
+        // Ligand grandchild A1: 5..6
+        // Ligand child B: 6..7
+        // Flex root: 7..9 (atom 8 inactive hydrogen)
+        // Flex child C: 9..10
+        let atoms = vec![
+            atom(0.2, -0.3, 0.4),
+            atom(0.9, 0.1, -0.2),
+            atom(-0.4, 0.5, 0.6),
+            atom(0.3, 0.7, -0.1),
+            atom(-0.8, 0.2, 0.3),
+            atom(0.5, -0.4, 0.9),
+            atom(-0.2, -0.6, 0.1),
+            atom(0.1, 0.8, -0.5),
+            atom(-0.3, -0.2, 0.7),
+            atom(0.4, 0.3, 0.8),
+        ];
+        let is_active = [
+            true, false, true, true, false, true, true, true, false, true,
+        ];
+
+        let root_frame = Frame::new(Vec3::new(1.0, 2.0, 3.0));
+        let mut lig = FlexibleBody::new(RigidBody::new(root_frame.origin(), 0, 3));
+        let seg_a = Segment::new(
+            Vec3::new(2.0, 2.0, 3.0),
+            3,
+            5,
+            root_frame.origin(),
+            &root_frame,
+        );
+        let seg_a_frame = Frame::new(Vec3::new(2.0, 2.0, 3.0));
+        let mut branch_a = Branch::new(seg_a);
+        branch_a.children.push(Branch::new(Segment::new(
+            Vec3::new(2.0, 3.5, 3.0),
+            5,
+            6,
+            seg_a_frame.origin(),
+            &seg_a_frame,
+        )));
+        let branch_b = Branch::new(Segment::new(
+            Vec3::new(1.0, 2.0, 4.5),
+            6,
+            7,
+            root_frame.origin(),
+            &root_frame,
+        ));
+        lig.children.push(branch_a);
+        lig.children.push(branch_b);
+
+        let flex_origin = Vec3::new(-2.0, 1.0, 0.5);
+        let mut flex = MainBranch::new(FirstSegment::new(
+            flex_origin,
+            7,
+            9,
+            Vec3::new(-3.0, 1.0, 0.5),
+        ));
+        let flex_frame = Frame::new(flex_origin);
+        flex.children.push(Branch::new(Segment::new(
+            Vec3::new(-2.0, 2.5, 0.5),
+            9,
+            10,
+            flex_origin,
+            &flex_frame,
+        )));
+
+        let flat = FlatKinematics::compile(&[&lig], &[&flex], &atoms, atoms.len(), &is_active);
+        assert_eq!(flat.num_active_atoms(), 7);
+        assert_eq!(flat.inactive_atoms.len(), 3);
+
+        let active_to_model: Vec<usize> = is_active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &a)| a.then_some(i))
+            .collect();
+
+        let size = ConfSize {
+            ligands: vec![count_torsions(&lig)],
+            flex: vec![count_torsions(&flex)],
+        };
+        let mut rng = Rng64::new(77);
+        let mut flat_frames = flat.initial_frames();
+        let mut flat_ft = vec![ForceTorque::default(); flat.num_nodes()];
+        let mut flat_coords = vec![ZERO_VEC; flat.num_active_atoms()];
+        let mut flat_forces = vec![ZERO_VEC; flat.num_active_atoms()];
+
+        let mut ref_lig = lig.clone();
+        let mut ref_flex = flex.clone();
+        let mut ref_coords = vec![ZERO_VEC; atoms.len()];
+        let mut ref_forces = vec![ZERO_VEC; atoms.len()];
+
+        for trial in 0..200 {
+            let mut conf = Conf::new(&size);
+            conf.randomize(
+                Vec3::new(-5.0, -5.0, -5.0),
+                Vec3::new(5.0, 5.0, 5.0),
+                &mut rng,
+            );
+            // Also test ResidueConf path explicitly.
+            conf.flex[0] = ResidueConf {
+                torsions: conf.flex[0].torsions.clone(),
+            };
+
+            flat.set_conf(&conf, &mut flat_frames, &mut flat_coords);
+            ref_lig.set_ligand_conf(&atoms, &mut ref_coords, &conf.ligands[0]);
+            ref_flex.set_residue_conf(&atoms, &mut ref_coords, &conf.flex[0]);
+
+            // Active coordinates match bit-for-bit.
+            for (ai, &mi) in active_to_model.iter().enumerate() {
+                assert_eq!(
+                    flat_coords[ai].data.map(Fl::to_bits),
+                    ref_coords[mi].data.map(Fl::to_bits),
+                    "active coord mismatch at trial {trial}, atom {mi}"
+                );
+            }
+
+            // Reconstructed inactive hydrogen coordinates also match bit-for-bit.
+            let mut full_coords = vec![ZERO_VEC; atoms.len()];
+            for (ai, &mi) in active_to_model.iter().enumerate() {
+                full_coords[mi] = flat_coords[ai];
+            }
+            flat.sync_inactive_coords(&flat_frames, &mut full_coords);
+            for i in 0..atoms.len() {
+                assert_eq!(
+                    full_coords[i].data.map(Fl::to_bits),
+                    ref_coords[i].data.map(Fl::to_bits),
+                    "full coord mismatch at trial {trial}, atom {i}"
+                );
+            }
+
+            // Generate arbitrary forces on active atoms, zero on inactive hydrogens.
+            ref_forces.fill(ZERO_VEC);
+            for (ai, &mi) in active_to_model.iter().enumerate() {
+                let f = Vec3::new(
+                    ((trial * 13 + ai * 7) as Fl).sin() * 3.5,
+                    ((trial * 17 + ai * 11) as Fl).cos() * 2.25,
+                    ((trial * 19 + ai * 5) as Fl).sin() * -4.1,
+                );
+                flat_forces[ai] = f;
+                ref_forces[mi] = f;
+            }
+
+            let mut flat_change = Change::new(&size);
+            let mut ref_change = Change::new(&size);
+            flat.write_derivatives(
+                &flat_frames,
+                &flat_coords,
+                &flat_forces,
+                &mut flat_ft,
+                &mut flat_change,
+            );
+            ref_lig.derivative_ligand(&ref_coords, &ref_forces, &mut ref_change.ligands[0]);
+            ref_flex.derivative_residue(&ref_coords, &ref_forces, &mut ref_change.flex[0]);
+
+            assert_eq!(
+                flat_change.ligands[0].rigid.position.data.map(Fl::to_bits),
+                ref_change.ligands[0].rigid.position.data.map(Fl::to_bits),
+                "rigid force mismatch at trial {trial}"
+            );
+            assert_eq!(
+                flat_change.ligands[0]
+                    .rigid
+                    .orientation
+                    .data
+                    .map(Fl::to_bits),
+                ref_change.ligands[0]
+                    .rigid
+                    .orientation
+                    .data
+                    .map(Fl::to_bits),
+                "rigid torque mismatch at trial {trial}"
+            );
+            for (a, b) in flat_change.ligands[0]
+                .torsions
+                .iter()
+                .zip(&ref_change.ligands[0].torsions)
+            {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "ligand torsion mismatch at {trial}"
+                );
+            }
+            for (a, b) in flat_change.flex[0]
+                .torsions
+                .iter()
+                .zip(&ref_change.flex[0].torsions)
+            {
+                assert_eq!(a.to_bits(), b.to_bits(), "flex torsion mismatch at {trial}");
+            }
+        }
     }
 }
