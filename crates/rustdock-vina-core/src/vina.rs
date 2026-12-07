@@ -9,7 +9,7 @@ use crate::conf_independent::ConfIndependentInputs;
 use crate::coords::add_to_output_container;
 use crate::grid_dim::{GridDim, GridDims};
 use crate::igrid::IGrid;
-use crate::model::{Model, SearchModel};
+use crate::model::{ExactCacheSearchModel, FastCacheSearchModel, Model, SearchModel};
 use crate::monte_carlo::MonteCarlo;
 use crate::non_cache::NonCache;
 use crate::parallel_mc::ParallelMc;
@@ -17,7 +17,7 @@ use crate::parse_pdbqt::{parse_ligand_pdbqt_from_string, parse_receptor_pdbqt};
 use crate::precalculate::{Precalculate, PrecalculateByAtom};
 use crate::precision::SearchPrecision;
 use crate::quasi_newton::QuasiNewton;
-use crate::random::{auto_seed, Rng64};
+use crate::random::{auto_seed, FastRng, Rng64};
 use crate::scoring_function::{ScoringFunction, ScoringFunctionChoice};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -768,18 +768,55 @@ impl Vina {
         };
         let grid = self.grid.as_ref().unwrap();
         let p = self.precalculate.as_ref().unwrap();
-        let model = SearchModel::new(self.model.clone(), p, grid);
         let (a, b) = grid.corners();
         let mut poses = vec![];
         let search_timer = PhaseTimer::new("monte carlo search");
-        pmc.run(
-            &model,
-            &mut poses,
-            a,
-            b,
-            &mut Rng64::new(self.seed),
-            Option::<fn(f64)>::None,
-        );
+        match (self.precision, grid) {
+            (SearchPrecision::Exact, DockingGrid::Vina(cache)) => {
+                let model = ExactCacheSearchModel::new(&self.model, p, cache);
+                pmc.run(
+                    &model,
+                    &mut poses,
+                    a,
+                    b,
+                    &mut Rng64::new(self.seed),
+                    Option::<fn(f64)>::None,
+                );
+            }
+            (SearchPrecision::Fast, DockingGrid::Vina(cache)) => {
+                let model = FastCacheSearchModel::new(&self.model, p, cache);
+                pmc.run_fast(
+                    &model,
+                    &mut poses,
+                    a,
+                    b,
+                    &mut FastRng::new(self.seed),
+                    Option::<fn(f64)>::None,
+                );
+            }
+            (SearchPrecision::Fast, DockingGrid::Ad4(_)) => {
+                let model = SearchModel::new(self.model.clone(), p, grid);
+                pmc.run_fast(
+                    &model,
+                    &mut poses,
+                    a,
+                    b,
+                    &mut FastRng::new(self.seed),
+                    Option::<fn(f64)>::None,
+                );
+            }
+            (SearchPrecision::Exact, DockingGrid::Ad4(_)) => {
+                let model = SearchModel::new(self.model.clone(), p, grid);
+                pmc.run(
+                    &model,
+                    &mut poses,
+                    a,
+                    b,
+                    &mut Rng64::new(self.seed),
+                    Option::<fn(f64)>::None,
+                );
+            }
+        }
         drop(search_timer);
         let mut unique = vec![];
         for pose in poses {
@@ -802,13 +839,26 @@ impl Vina {
             ..Default::default()
         };
         let grid = self.grid.as_ref().unwrap();
-        let mut model = SearchModel::new(
-            self.model.clone(),
-            self.precalculate.as_ref().unwrap(),
-            grid,
-        );
+        let p = self.precalculate.as_ref().unwrap();
         let (a, b) = grid.corners();
-        let best = mc.run_best(&mut model, a, b, None, &mut Rng64::new(seed));
+        let best = match (self.precision, grid) {
+            (SearchPrecision::Exact, DockingGrid::Vina(cache)) => {
+                let mut model = ExactCacheSearchModel::new(&self.model, p, cache);
+                mc.run_best(&mut model, a, b, None, &mut Rng64::new(seed))
+            }
+            (SearchPrecision::Fast, DockingGrid::Vina(cache)) => {
+                let mut model = FastCacheSearchModel::new(&self.model, p, cache);
+                mc.run_best_fast(&mut model, a, b, None, &mut FastRng::new(seed))
+            }
+            (SearchPrecision::Fast, DockingGrid::Ad4(_)) => {
+                let mut model = SearchModel::new(self.model.clone(), p, grid);
+                mc.run_best_fast(&mut model, a, b, None, &mut FastRng::new(seed))
+            }
+            (SearchPrecision::Exact, DockingGrid::Ad4(_)) => {
+                let mut model = SearchModel::new(self.model.clone(), p, grid);
+                mc.run_best(&mut model, a, b, None, &mut Rng64::new(seed))
+            }
+        };
         Ok(best.e)
     }
 
@@ -857,14 +907,6 @@ impl Vina {
             t_deriv += (t4 - t3).as_secs_f64();
         }
         let t_total = total.elapsed().as_secs_f64();
-        let mut search = SearchModel::new(self.model.clone(), p, grid);
-        let full = Instant::now();
-        for k in 0..iterations {
-            search.set_conf(&confs[k % confs.len()]);
-            sink += search.eval_deriv(v, &mut g);
-        }
-        let t_full = full.elapsed().as_secs_f64();
-        std::hint::black_box(sink);
         let per = |t: f64| t / iterations as f64 * 1e9;
         let pairs: usize = self
             .model
@@ -874,7 +916,7 @@ impl Vina {
             .sum::<usize>()
             + self.model.inter_pairs.len()
             + self.model.other_pairs.len();
-        Ok(vec![
+        let mut out = vec![
             ("[movable atoms]", self.model.num_movable_atoms() as f64),
             ("[pairs]", pairs as f64),
             ("set_conf", per(t_set)),
@@ -882,8 +924,40 @@ impl Vina {
             ("pairs", per(t_intra)),
             ("derivatives", per(t_deriv)),
             ("sum(parts, timed)", per(t_total)),
-            ("set_conf+eval_deriv", per(t_full)),
-        ])
+        ];
+        match grid {
+            DockingGrid::Vina(cache) => {
+                let mut exact_search = ExactCacheSearchModel::new(&self.model, p, cache);
+                let full = Instant::now();
+                for k in 0..iterations {
+                    exact_search.set_conf(&confs[k % confs.len()]);
+                    sink += exact_search.eval_deriv(v, &mut g);
+                }
+                let t_full = full.elapsed().as_secs_f64();
+                out.push(("set_conf+eval_deriv", per(t_full)));
+
+                let mut fast_search = FastCacheSearchModel::new(&self.model, p, cache);
+                let fast = Instant::now();
+                for k in 0..iterations {
+                    fast_search.set_conf(&confs[k % confs.len()]);
+                    sink += fast_search.eval_deriv(v, &mut g);
+                }
+                let t_fast = fast.elapsed().as_secs_f64();
+                out.push(("fast set_conf+eval", per(t_fast)));
+            }
+            DockingGrid::Ad4(_) => {
+                let mut search = SearchModel::new(self.model.clone(), p, grid);
+                let full = Instant::now();
+                for k in 0..iterations {
+                    search.set_conf(&confs[k % confs.len()]);
+                    sink += search.eval_deriv(v, &mut g);
+                }
+                let t_full = full.elapsed().as_secs_f64();
+                out.push(("set_conf+eval_deriv", per(t_full)));
+            }
+        }
+        std::hint::black_box(sink);
+        Ok(out)
     }
 
     pub fn finalize_poses(&mut self, unique: OutputContainer) -> Result<(), String> {
@@ -1479,5 +1553,114 @@ mod performance_equivalence_tests {
             .contains("Loaded maps do not cover all ligand atom types"));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_cache_search_model_matches_generic_search_model_bitwise() {
+        let mut v = engine(1);
+        let grid = v.grid.as_ref().unwrap();
+        let p = v.precalculate.as_ref().unwrap();
+        let (a, b) = grid.corners();
+
+        // Single-chain parity: ExactCacheSearchModel via bench_single_chain vs SearchModel::new.
+        let e_exact_chain = v.bench_single_chain(7, Some(30)).unwrap();
+        let mc = MonteCarlo {
+            global_steps: 30,
+            local_steps: (25 + v.model.num_movable_atoms()) as u32 / 3,
+            num_saved_mins: 9,
+            hunt_cap: Vec3::new(10.0, 10.0, 10.0),
+            ..Default::default()
+        };
+        let mut generic = SearchModel::new(v.model.clone(), p, grid);
+        let e_generic_chain = mc.run_best(&mut generic, a, b, None, &mut Rng64::new(7)).e;
+        assert_eq!(
+            e_exact_chain.to_bits(),
+            e_generic_chain.to_bits(),
+            "single chain exact vs generic mismatch: {e_exact_chain} vs {e_generic_chain}"
+        );
+
+        // Full global_search parity (ExactCacheSearchModel vs SearchModel::new).
+        let mut ref_poses = Vec::new();
+        let pmc = ParallelMc {
+            mc: MonteCarlo {
+                global_steps: (105
+                    * (50
+                        + v.model.num_movable_atoms()
+                        + 10 * v.model.get_size().num_degrees_of_freedom()))
+                    as u32,
+                local_steps: (25 + v.model.num_movable_atoms()) as u32 / 3,
+                max_evals: 2000,
+                min_rmsd: 1.0,
+                num_saved_mins: 4,
+                hunt_cap: Vec3::new(10.0, 10.0, 10.0),
+                ..Default::default()
+            },
+            num_tasks: 3,
+            num_threads: 1,
+            display_progress: false,
+        };
+        let generic_for_pmc = SearchModel::new(v.model.clone(), p, grid);
+        pmc.run(
+            &generic_for_pmc,
+            &mut ref_poses,
+            a,
+            b,
+            &mut Rng64::new(42),
+            Option::<fn(f64)>::None,
+        );
+        let mut ref_unique = Vec::new();
+        for pose in ref_poses {
+            add_to_output_container(&mut ref_unique, pose, 1.0, 4);
+        }
+        let mut v_ref = engine(1);
+        v_ref.finalize_poses(ref_unique).unwrap();
+
+        v.global_search(3, 4, 1.0, 2000).unwrap();
+        assert_eq!(
+            v.get_poses(4, 100.0).unwrap(),
+            v_ref.get_poses(4, 100.0).unwrap()
+        );
+    }
+
+    #[test]
+    fn fast_precision_global_search_recovers_1iep_affinity_with_exact_refinement() {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(2, 8);
+        let mut v = engine(threads);
+        v.set_precision(SearchPrecision::Fast);
+        v.global_search(8, 9, 1.0, 250_000).unwrap();
+        let energies = v.get_poses_energies(9, 100.0).unwrap();
+        assert!(!energies.is_empty());
+        let best = energies[0][0];
+        assert!(
+            best < -12.5,
+            "expected fast-precision 1iep best affinity < -12.5 kcal/mol, got {best}"
+        );
+        // Best pose sits loaded in `v.model`; verify exact f64 `score()` matches finalized affinity.
+        let exact_rescore = v.score_with_unbound(energies[0][4]).unwrap();
+        assert!(
+            (exact_rescore[0] - best).abs() < 1e-12,
+            "finalized pose energy {best} did not match exact f64 rescore {}",
+            exact_rescore[0]
+        );
+
+        // Verify fast-precision thread-count invariance on a shorter run.
+        let mut fast_1 = engine(1);
+        fast_1.set_precision(SearchPrecision::Fast);
+        fast_1.global_search(4, 4, 1.0, 2500).unwrap();
+
+        let mut fast_3 = engine(3);
+        fast_3.set_precision(SearchPrecision::Fast);
+        fast_3.global_search(4, 4, 1.0, 2500).unwrap();
+        assert_eq!(
+            fast_1.get_poses(4, 100.0).unwrap(),
+            fast_3.get_poses(4, 100.0).unwrap()
+        );
+
+        // Verify bench_eval_parts reports both exact and fast paths.
+        let parts = fast_1.bench_eval_parts(100).unwrap();
+        assert!(parts.iter().any(|(name, _)| *name == "set_conf+eval_deriv"));
+        assert!(parts.iter().any(|(name, _)| *name == "fast set_conf+eval"));
     }
 }

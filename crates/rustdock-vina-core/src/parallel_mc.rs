@@ -4,7 +4,7 @@ use crate::conf::{OutputContainer, OutputType};
 use crate::coords::add_to_output_container;
 use crate::monte_carlo::{MonteCarlo, MonteCarloModel};
 use crate::parallel_progress::ParallelProgress;
-use crate::random::{random_int, Rng64};
+use crate::random::{random_int, FastRng, Rng64};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParallelMc {
@@ -137,6 +137,120 @@ impl ParallelMc {
                                 }
                             };
                             self.mc.run_with_workspace(
+                                &mut task_model,
+                                Some(model),
+                                &mut task_out,
+                                corner1,
+                                corner2,
+                                Some(&mut tick),
+                                &mut rng,
+                                &mut workspace,
+                            );
+                            if steps % 100 != 0 {
+                                let _ = sender.send(steps % 100);
+                            }
+                            *task_outputs[task].lock().expect("task output") = task_out;
+                        }
+                    });
+                }
+                drop(sender);
+                for steps in receiver {
+                    progress.advance(steps);
+                }
+            });
+        }
+        let task_outputs: Vec<OutputContainer> = task_outputs
+            .into_iter()
+            .map(|out| out.into_inner().expect("task output"))
+            .collect();
+
+        merge_many_output_containers(&task_outputs, out, self.mc.min_rmsd, self.mc.num_saved_mins);
+    }
+
+    /// Parallel Monte Carlo search using `FastRng` (`Xoshiro256++`) for `--precision fast`.
+    /// Deterministic and thread-count-invariant for any given seed.
+    pub fn run_fast<M, F>(
+        &self,
+        model: &M,
+        out: &mut OutputContainer,
+        corner1: Vec3,
+        corner2: Vec3,
+        generator: &mut FastRng,
+        progress_callback: Option<F>,
+    ) where
+        M: MonteCarloModel + Clone + Send + Sync,
+        F: FnMut(f64),
+    {
+        assert!(self.num_tasks > 0 && self.num_threads > 0);
+        let seeds: Vec<_> = (0..self.num_tasks)
+            .map(|_| generator.random_int(0, 1_000_000) as u64)
+            .collect();
+        let task_outputs: Vec<std::sync::Mutex<OutputContainer>> = (0..self.num_tasks)
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let workers = self.num_threads.min(self.num_tasks);
+        let size = model.size();
+
+        if !self.display_progress {
+            let run_worker = || {
+                let mut task_model = model.clone();
+                let mut workspace = BfgsWorkspace::for_size(&size);
+                loop {
+                    let task = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if task >= seeds.len() {
+                        break;
+                    }
+                    let mut task_out = Vec::new();
+                    let mut rng = FastRng::new(seeds[task]);
+                    self.mc.run_with_workspace_fast(
+                        &mut task_model,
+                        Some(model),
+                        &mut task_out,
+                        corner1,
+                        corner2,
+                        None,
+                        &mut rng,
+                        &mut workspace,
+                    );
+                    *task_outputs[task].lock().expect("task output") = task_out;
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    scope.spawn(run_worker);
+                }
+                run_worker();
+            });
+        } else {
+            let mut progress = ParallelProgress::new(
+                progress_callback.map(|callback| Box::new(callback) as Box<dyn FnMut(f64)>),
+            );
+            progress.init((self.num_tasks as u32 * self.mc.global_steps) as u64);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let sender = sender.clone();
+                    let (seeds, task_outputs, next_task, size) =
+                        (&seeds, &task_outputs, &next_task, &size);
+                    scope.spawn(move || {
+                        let mut task_model = model.clone();
+                        let mut workspace = BfgsWorkspace::for_size(size);
+                        loop {
+                            let task = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if task >= seeds.len() {
+                                break;
+                            }
+                            let mut task_out = Vec::new();
+                            let mut rng = FastRng::new(seeds[task]);
+                            let mut steps = 0u64;
+                            let mut tick = || {
+                                steps += 1;
+                                if steps % 100 == 0 {
+                                    let _ = sender.send(100);
+                                }
+                            };
+                            self.mc.run_with_workspace_fast(
                                 &mut task_model,
                                 Some(model),
                                 &mut task_out,
@@ -368,6 +482,72 @@ mod tests {
             Some(|pct: f64| progress_updates.push(pct)),
         );
         assert_eq!(clones_prog.load(Ordering::Relaxed), 2);
+        assert_eq!(out_1, out_prog);
+        assert!(!progress_updates.is_empty());
+    }
+
+    #[test]
+    fn parallel_mc_fast_is_thread_count_invariant_and_reports_progress() {
+        let base_mc = MonteCarlo {
+            global_steps: 20,
+            local_steps: 4,
+            num_saved_mins: 4,
+            ..Default::default()
+        };
+        let model = FakeModel {
+            size: ConfSize {
+                ligands: vec![2],
+                flex: vec![],
+            },
+        };
+        let mut out_1 = Vec::new();
+        ParallelMc {
+            mc: base_mc.clone(),
+            num_tasks: 6,
+            num_threads: 1,
+            display_progress: false,
+        }
+        .run_fast(
+            &model,
+            &mut out_1,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut FastRng::new(42),
+            Option::<fn(f64)>::None,
+        );
+        let mut out_2 = Vec::new();
+        ParallelMc {
+            mc: base_mc.clone(),
+            num_tasks: 6,
+            num_threads: 3,
+            display_progress: false,
+        }
+        .run_fast(
+            &model,
+            &mut out_2,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut FastRng::new(42),
+            Option::<fn(f64)>::None,
+        );
+        let mut out_prog = Vec::new();
+        let mut progress_updates = Vec::new();
+        ParallelMc {
+            mc: base_mc,
+            num_tasks: 6,
+            num_threads: 2,
+            display_progress: true,
+        }
+        .run_fast(
+            &model,
+            &mut out_prog,
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            &mut FastRng::new(42),
+            Some(|pct: f64| progress_updates.push(pct)),
+        );
+        assert!(!out_1.is_empty());
+        assert_eq!(out_1, out_2);
         assert_eq!(out_1, out_prog);
         assert!(!progress_updates.is_empty());
     }
