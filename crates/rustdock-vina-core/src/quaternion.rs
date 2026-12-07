@@ -12,18 +12,22 @@ pub struct Quaternion {
 pub const QT_IDENTITY: Quaternion = Quaternion::new(1.0, 0.0, 0.0, 0.0);
 
 impl Quaternion {
+    #[inline(always)]
     pub const fn new(r: f64, i: f64, j: f64, k: f64) -> Self {
         Self { r, i, j, k }
     }
 
+    #[inline(always)]
     pub fn norm_sqr(self) -> f64 {
         self.r * self.r + self.i * self.i + self.j * self.j + self.k * self.k
     }
 
+    #[inline(always)]
     pub fn norm(self) -> f64 {
         self.norm_sqr().sqrt()
     }
 
+    #[inline]
     pub fn normalized(mut self) -> Self {
         let norm = self.norm();
         assert!(norm > EPSILON_FL);
@@ -34,6 +38,7 @@ impl Quaternion {
         self
     }
 
+    #[inline(always)]
     pub fn normalize_approx(&mut self, tolerance: f64) {
         let s = self.norm_sqr();
         if (s - 1.0).abs() >= tolerance {
@@ -41,6 +46,7 @@ impl Quaternion {
         }
     }
 
+    #[inline(always)]
     pub fn conjugate(self) -> Self {
         Self::new(self.r, -self.i, -self.j, -self.k)
     }
@@ -49,6 +55,7 @@ impl Quaternion {
 impl core::ops::Mul for Quaternion {
     type Output = Quaternion;
 
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self::Output {
         Quaternion::new(
             self.r * rhs.r - self.i * rhs.i - self.j * rhs.j - self.k * rhs.k,
@@ -59,22 +66,25 @@ impl core::ops::Mul for Quaternion {
     }
 }
 
+#[inline(always)]
 pub fn quaternion_approx_eq(a: Quaternion, b: Quaternion) -> bool {
     eq_fl(a.r, b.r) && eq_fl(a.i, b.i) && eq_fl(a.j, b.j) && eq_fl(a.k, b.k)
 }
 
+#[inline(always)]
 pub fn quaternion_is_normalized(q: Quaternion) -> bool {
     eq_fl(q.norm_sqr(), 1.0) && eq_fl(q.norm(), 1.0)
 }
 
+#[inline(always)]
 pub fn angle_axis_to_quaternion(axis: Vec3, angle: f64) -> Quaternion {
     debug_assert!(eq_fl(axis.norm(), 1.0));
     let angle = normalized_angle(angle);
-    let c = (angle / 2.0).cos();
-    let s = (angle / 2.0).sin();
+    let (s, c) = (angle * 0.5).sin_cos();
     Quaternion::new(c, s * axis[0], s * axis[1], s * axis[2])
 }
 
+#[inline]
 pub fn rotation_to_quaternion(rotation: Vec3) -> Quaternion {
     let angle = rotation.norm();
     if angle > EPSILON_FL {
@@ -84,6 +94,7 @@ pub fn rotation_to_quaternion(rotation: Vec3) -> Quaternion {
     }
 }
 
+#[inline]
 pub fn quaternion_to_angle(q: Quaternion) -> Vec3 {
     debug_assert!(quaternion_is_normalized(q));
     let c = q.r;
@@ -104,6 +115,7 @@ pub fn quaternion_to_angle(q: Quaternion) -> Vec3 {
     }
 }
 
+#[inline(always)]
 pub fn quaternion_to_r3(q: Quaternion) -> Mat3 {
     debug_assert!(quaternion_is_normalized(q));
 
@@ -152,12 +164,14 @@ pub fn random_orientation(generator: &mut Rng64) -> Quaternion {
     }
 }
 
+#[inline]
 pub fn quaternion_increment(q: &mut Quaternion, rotation: Vec3) {
     debug_assert!(quaternion_is_normalized(*q));
     *q = rotation_to_quaternion(rotation) * *q;
     q.normalize_approx(1e-6);
 }
 
+#[inline]
 pub fn quaternion_difference(b: Quaternion, a: Quaternion) -> Vec3 {
     debug_assert!(quaternion_is_normalized(a));
     debug_assert!(quaternion_is_normalized(b));

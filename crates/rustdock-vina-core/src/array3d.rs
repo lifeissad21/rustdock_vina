@@ -57,18 +57,22 @@ impl<T: Clone> Array3d<T> {
 }
 
 impl<T> Array3d<T> {
+    #[inline(always)]
     pub fn dim0(&self) -> usize {
         self.i
     }
 
+    #[inline(always)]
     pub fn dim1(&self) -> usize {
         self.j
     }
 
+    #[inline(always)]
     pub fn dim2(&self) -> usize {
         self.k
     }
 
+    #[inline(always)]
     pub fn dim(&self, index: usize) -> usize {
         match index {
             0 => self.i,
@@ -78,6 +82,7 @@ impl<T> Array3d<T> {
         }
     }
 
+    #[inline(always)]
     pub fn index(&self, i: usize, j: usize, k: usize) -> usize {
         debug_assert!(i < self.i);
         debug_assert!(j < self.j);
@@ -86,19 +91,23 @@ impl<T> Array3d<T> {
     }
 
     /// Raw storage, X fastest: element (i, j, k) is at `i + dim0 * (j + dim1 * k)`.
+    #[inline(always)]
     pub fn as_slice(&self) -> &[T] {
         &self.data
     }
 
     /// Mutable raw storage; same layout as `as_slice`.
+    #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.data
     }
 
+    #[inline(always)]
     pub fn get(&self, i: usize, j: usize, k: usize) -> &T {
         &self.data[self.index(i, j, k)]
     }
 
+    #[inline(always)]
     pub fn get_mut(&mut self, i: usize, j: usize, k: usize) -> &mut T {
         let index = self.index(i, j, k);
         &mut self.data[index]

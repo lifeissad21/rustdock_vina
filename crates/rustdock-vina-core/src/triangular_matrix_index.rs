@@ -1,9 +1,11 @@
+#[inline(always)]
 pub fn triangular_matrix_index(n: usize, i: usize, j: usize) -> usize {
     debug_assert!(j < n);
     debug_assert!(i <= j);
     i + j * (j + 1) / 2
 }
 
+#[inline(always)]
 pub fn triangular_matrix_index_permissive(n: usize, i: usize, j: usize) -> usize {
     if i <= j {
         triangular_matrix_index(n, i, j)
@@ -12,6 +14,7 @@ pub fn triangular_matrix_index_permissive(n: usize, i: usize, j: usize) -> usize
     }
 }
 
+#[inline(always)]
 pub fn strictly_triangular_matrix_index(n: usize, i: usize, j: usize) -> usize {
     debug_assert!(j < n);
     debug_assert!(i < j);
@@ -19,6 +22,7 @@ pub fn strictly_triangular_matrix_index(n: usize, i: usize, j: usize) -> usize {
     i + j * (j - 1) / 2
 }
 
+#[inline(always)]
 pub fn strictly_triangular_matrix_index_permissive(n: usize, i: usize, j: usize) -> usize {
     if i < j {
         strictly_triangular_matrix_index(n, i, j)

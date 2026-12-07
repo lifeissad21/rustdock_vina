@@ -1,14 +1,17 @@
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
+
 use crate::ad4cache::Ad4Cache;
 use crate::ad4cache::Ad4CacheModel;
 use crate::atom::{Atom, AtomIndex, Bond};
 use crate::atom_constants::*;
 use crate::atom_type::{num_atom_types, AtomTyping};
-use crate::cache::Cache;
-use crate::cache::CacheModel;
-use crate::common::{sqr, vec_distance_sqr, Fl, Vec3, MAX_FL, ZERO_VEC};
+use crate::cache::{canonical_xs_map_type, Cache, CacheModel};
+use crate::common::{not_max, sqr, vec_distance_sqr, Fl, Vec3, EPSILON_FL, MAX_FL, ZERO_VEC};
 use crate::conf::{Change, Conf, ConfSize};
 use crate::coords::rmsd_upper_bound;
 use crate::curl::{curl, curl_with_derivative};
+use crate::grid::{FastGrid, Grid};
 use crate::igrid::IGrid;
 use crate::matrix::StrictlyTriangularMatrix;
 use crate::monte_carlo::MonteCarloModel;
@@ -17,8 +20,11 @@ use crate::non_cache::NonCache;
 use crate::non_cache::NonCacheModel;
 use crate::precalculate::{PrecalculateByAtom, PrecalculateByAtomModel};
 use crate::quasi_newton::QuasiNewtonModel;
+use crate::simd::F64x2;
 use crate::szv_grid::SzvGridModel;
-use crate::tree::{count_torsions, FlexibleBody, MainBranch};
+use crate::tree::{
+    count_torsions, FlatFrame, FlatKinematics, FlexibleBody, ForceTorque, MainBranch,
+};
 use crate::triangular_matrix_index::triangular_matrix_index_permissive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +130,8 @@ pub struct Model {
     pub glue_pairs: InteractingPairs,
     num_movable_atoms: usize,
     atom_typing_used: AtomTyping,
+    shared_atoms: Option<Arc<Vec<Atom>>>,
+    shared_grid_atoms: Option<Arc<Vec<Atom>>>,
 }
 
 impl Default for Model {
@@ -147,6 +155,34 @@ impl Model {
             glue_pairs: Vec::new(),
             num_movable_atoms: 0,
             atom_typing_used,
+            shared_atoms: None,
+            shared_grid_atoms: None,
+        }
+    }
+
+    fn new_search_scratch(
+        atom_typing_used: AtomTyping,
+        num_movable_atoms: usize,
+        coords: Vec<Vec3>,
+        minus_forces: Vec<Vec3>,
+        shared_atoms: Arc<Vec<Atom>>,
+        shared_grid_atoms: Option<Arc<Vec<Atom>>>,
+    ) -> Self {
+        Self {
+            coords,
+            minus_forces,
+            grid_atoms: Vec::new(),
+            atoms: Vec::new(),
+            ligands: Vec::new(),
+            flex: Vec::new(),
+            flex_context: Vec::new(),
+            other_pairs: Vec::new(),
+            inter_pairs: Vec::new(),
+            glue_pairs: Vec::new(),
+            num_movable_atoms,
+            atom_typing_used,
+            shared_atoms: Some(shared_atoms),
+            shared_grid_atoms,
         }
     }
 
@@ -543,79 +579,239 @@ impl Model {
         for atom in self.grid_atoms.iter_mut().chain(&mut self.atoms) {
             atom.bonds.clear();
         }
-        let n = self.grid_atoms.len() + self.atoms.len();
-        // Spatial buckets only narrow candidates; bond criteria match the reference.
-        let mut buckets = std::collections::HashMap::<(i32, i32, i32), Vec<usize>>::new();
-        let key = |v: Vec3| {
-            (
-                (v[0] / 4.0).floor() as i32,
-                (v[1] / 4.0).floor() as i32,
-                (v[2] / 4.0).floor() as i32,
-            )
-        };
-        for i in 0..n {
-            buckets
-                .entry(key(self.atom_coords(self.sz_to_atom_index(i))))
-                .or_default()
-                .push(i);
+        let grid_len = self.grid_atoms.len();
+        let n = grid_len + self.atoms.len();
+        if n == 0 {
+            return;
         }
+
+        let max_cov = max_covalent_radius();
+        let num_movable = self.num_movable_atoms;
+
+        // Pre-extract flat coordinates and cell indices (4.0 Å grid cells).
+        let mut all_coords = Vec::with_capacity(n);
+        let mut cells = Vec::with_capacity(n);
+        let mut min_c = [i32::MAX; 3];
+        let mut max_c = [i32::MIN; 3];
+        for i in 0..n {
+            let v = if i < grid_len {
+                self.grid_atoms[i].coords
+            } else {
+                self.coords[i - grid_len]
+            };
+            all_coords.push(v);
+            let c = [
+                (v[0] * 0.25).floor() as i32,
+                (v[1] * 0.25).floor() as i32,
+                (v[2] * 0.25).floor() as i32,
+            ];
+            for k in 0..3 {
+                if c[k] < min_c[k] {
+                    min_c[k] = c[k];
+                }
+                if c[k] > max_c[k] {
+                    max_c[k] = c[k];
+                }
+            }
+            cells.push(c);
+        }
+
+        let dims = [
+            (max_c[0] as i64 - min_c[0] as i64 + 1) as usize,
+            (max_c[1] as i64 - min_c[1] as i64 + 1) as usize,
+            (max_c[2] as i64 - min_c[2] as i64 + 1) as usize,
+        ];
+        let total_cells = dims[0]
+            .checked_mul(dims[1])
+            .and_then(|v| v.checked_mul(dims[2]));
+
+        enum SpatialIndex {
+            Dense {
+                dims: [usize; 3],
+                min_c: [i32; 3],
+                offsets: Vec<u32>,
+                atoms: Vec<u32>,
+            },
+            Sparse(std::collections::HashMap<(i32, i32, i32), Vec<usize>>),
+        }
+
+        let spatial = if let Some(total) = total_cells.filter(|&t| t <= 4_000_000) {
+            let (nx, ny) = (dims[0], dims[1]);
+            let mut offsets = vec![0u32; total + 1];
+            for c in &cells {
+                let cx = (c[0] - min_c[0]) as usize;
+                let cy = (c[1] - min_c[1]) as usize;
+                let cz = (c[2] - min_c[2]) as usize;
+                let idx = cx + nx * (cy + ny * cz);
+                offsets[idx + 1] += 1;
+            }
+            for k in 1..=total {
+                offsets[k] += offsets[k - 1];
+            }
+            let mut cursor = offsets[..total].to_vec();
+            let mut cell_atoms = vec![0u32; n];
+            for (i, c) in cells.iter().enumerate() {
+                let cx = (c[0] - min_c[0]) as usize;
+                let cy = (c[1] - min_c[1]) as usize;
+                let cz = (c[2] - min_c[2]) as usize;
+                let idx = cx + nx * (cy + ny * cz);
+                let pos = cursor[idx] as usize;
+                cell_atoms[pos] = i as u32;
+                cursor[idx] += 1;
+            }
+            SpatialIndex::Dense {
+                dims,
+                min_c,
+                offsets,
+                atoms: cell_atoms,
+            }
+        } else {
+            let mut buckets = std::collections::HashMap::<(i32, i32, i32), Vec<usize>>::new();
+            for (i, c) in cells.iter().enumerate() {
+                buckets.entry((c[0], c[1], c[2])).or_default().push(i);
+            }
+            SpatialIndex::Sparse(buckets)
+        };
+
+        let is_variable = |i: usize, j: usize| -> bool {
+            let i_grid = i < grid_len;
+            let j_grid = j < grid_len;
+            if i_grid && j_grid {
+                return false;
+            }
+            if i_grid {
+                return (j - grid_len) < num_movable;
+            }
+            if j_grid {
+                return (i - grid_len) < num_movable;
+            }
+            let ai = i - grid_len;
+            let aj = j - grid_len;
+            if ai == aj {
+                false
+            } else {
+                let (lo, hi) = mobility_i(ai, aj);
+                *mobility.get(lo, hi) == DistanceType::Variable
+            }
+        };
+
+        // Hoist reusable buffer outside the atom loop; cache (j, AtomIndex, coords, r2_ij).
+        let mut relevant: Vec<(usize, AtomIndex, Vec3, Fl)> = Vec::with_capacity(64);
+
         for i in 0..n {
             let a = self.sz_to_atom_index(i);
-            let atom = self.get_atom_ref(a);
-            let radius = if atom.base.atom_type.ad < AD_TYPE_SIZE {
-                ad_type_property(atom.base.atom_type.ad).covalent_radius
+            let a_type = self.get_atom_ref(a).base.atom_type;
+            let radius = if a_type.ad < AD_TYPE_SIZE {
+                ad_type_property(a_type.ad).covalent_radius
             } else {
-                max_covalent_radius()
+                max_cov
             };
-            let cutoff = sqr(1.1 * (radius + max_covalent_radius()));
-            let (x, y, z) = key(self.atom_coords(a));
-            let mut relevant = Vec::new();
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if let Some(indices) = buckets.get(&(x + dx, y + dy, z + dz)) {
-                            relevant.extend(indices.iter().copied().filter(|&j| {
-                                j != i
-                                    && self.distance_type_between(
-                                        mobility,
-                                        a,
-                                        self.sz_to_atom_index(j),
-                                    ) != DistanceType::Variable
-                                    && self.distance_sqr_between(a, self.sz_to_atom_index(j))
-                                        < cutoff
-                            }));
+            let cutoff = sqr(1.1 * (radius + max_cov));
+            let coord_a = all_coords[i];
+            let [cx, cy, cz] = cells[i];
+
+            relevant.clear();
+            match &spatial {
+                SpatialIndex::Dense {
+                    dims,
+                    min_c,
+                    offsets,
+                    atoms,
+                } => {
+                    let (nx, ny, nz) = (dims[0], dims[1], dims[2]);
+                    let rx = cx - min_c[0];
+                    let ry = cy - min_c[1];
+                    let rz = cz - min_c[2];
+                    for dx in -1..=1 {
+                        let nx_i = rx + dx;
+                        if nx_i < 0 || nx_i as usize >= nx {
+                            continue;
+                        }
+                        for dy in -1..=1 {
+                            let ny_i = ry + dy;
+                            if ny_i < 0 || ny_i as usize >= ny {
+                                continue;
+                            }
+                            for dz in -1..=1 {
+                                let nz_i = rz + dz;
+                                if nz_i < 0 || nz_i as usize >= nz {
+                                    continue;
+                                }
+                                let cell_idx =
+                                    nx_i as usize + nx * (ny_i as usize + ny * nz_i as usize);
+                                let start = offsets[cell_idx] as usize;
+                                let end = offsets[cell_idx + 1] as usize;
+                                for &j_u32 in &atoms[start..end] {
+                                    let j = j_u32 as usize;
+                                    if j == i || is_variable(i, j) {
+                                        continue;
+                                    }
+                                    let coord_j = all_coords[j];
+                                    let r2 = vec_distance_sqr(coord_a, coord_j);
+                                    if r2 < cutoff {
+                                        relevant.push((j, self.sz_to_atom_index(j), coord_j, r2));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SpatialIndex::Sparse(buckets) => {
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(indices) = buckets.get(&(cx + dx, cy + dy, cz + dz)) {
+                                    for &j in indices {
+                                        if j == i || is_variable(i, j) {
+                                            continue;
+                                        }
+                                        let coord_j = all_coords[j];
+                                        let r2 = vec_distance_sqr(coord_a, coord_j);
+                                        if r2 < cutoff {
+                                            relevant.push((
+                                                j,
+                                                self.sz_to_atom_index(j),
+                                                coord_j,
+                                                r2,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            for &j in &relevant {
+
+            for &(j, b, coord_b, r2) in &relevant {
                 if j <= i {
                     continue;
                 }
-                let b = self.sz_to_atom_index(j);
-                let length = self
-                    .get_atom_ref(a)
-                    .base
-                    .atom_type
-                    .optimal_covalent_bond_length(self.get_atom_ref(b).base.atom_type);
-                let r2 = self.distance_sqr_between(a, b);
-                let between = relevant.iter().any(|&k| {
-                    let c = self.sz_to_atom_index(k);
-                    c != a
-                        && c != b
-                        && self.distance_type_between(mobility, a, c) != DistanceType::Variable
-                        && self.distance_type_between(mobility, b, c) != DistanceType::Variable
-                        && self.distance_sqr_between(a, c) < r2
-                        && self.distance_sqr_between(b, c) < r2
+                let length =
+                    a_type.optimal_covalent_bond_length(self.get_atom_ref(b).base.atom_type);
+                if r2 >= sqr(1.1 * length) {
+                    continue;
+                }
+                let between = relevant.iter().any(|&(k, _c, coord_c, r2_ac)| {
+                    k != j
+                        && r2_ac < r2
+                        && vec_distance_sqr(coord_b, coord_c) < r2
+                        && !is_variable(j, k)
                 });
-                if r2 < sqr(1.1 * length) && !between {
-                    let rotor = self.distance_type_between(mobility, a, b) == DistanceType::Rotor;
+                if !between {
+                    let rotor = if a.in_grid || b.in_grid {
+                        false
+                    } else {
+                        let (lo, hi) = mobility_i(a.i, b.i);
+                        *mobility.get(lo, hi) == DistanceType::Rotor
+                    };
+                    let bond_len = r2.sqrt();
                     self.get_atom_mut(a)
                         .bonds
-                        .push(Bond::new(b, r2.sqrt(), rotor));
+                        .push(Bond::new(b, bond_len, rotor));
                     self.get_atom_mut(b)
                         .bonds
-                        .push(Bond::new(a, r2.sqrt(), rotor));
+                        .push(Bond::new(a, bond_len, rotor));
                 }
             }
         }
@@ -681,19 +877,29 @@ impl Model {
         self.other_pairs.extend(b.other_pairs);
         self.inter_pairs.extend(b.inter_pairs);
         self.glue_pairs.extend(b.glue_pairs);
+        let cg_mask = self.compute_cg_masks();
+        let n_types = num_atom_types(self.atom_typing_used);
         for i in 0..a_m {
+            let t1 = self.atoms[i].base.atom_type.get(self.atom_typing_used);
+            if t1 >= n_types {
+                continue;
+            }
+            let mask_i = cg_mask[i];
+            let ad_i = self.atoms[i].base.atom_type.ad;
             for j in a_m..a_m + b_m {
-                if self.is_closure_clash(i, j) || self.is_unmatched_closure_dummy(i, j) {
+                let ad_j = self.atoms[j].base.atom_type.ad;
+                if ((mask_i & cg_mask[j]) != 0 && !matches_glue_pair(ad_i, ad_j))
+                    || unmatched_closure_dummy(ad_i, ad_j)
+                {
                     continue;
                 }
-                let t1 = self.atoms[i].base.atom_type.get(self.atom_typing_used);
                 let t2 = self.atoms[j].base.atom_type.get(self.atom_typing_used);
-                let n = num_atom_types(self.atom_typing_used);
-                if t1 >= n || t2 >= n {
+                if t2 >= n_types {
                     continue;
                 }
-                let p = InteractingPair::new(triangular_matrix_index_permissive(n, t1, t2), i, j);
-                if self.is_glue_pair(i, j) {
+                let p =
+                    InteractingPair::new(triangular_matrix_index_permissive(n_types, t1, t2), i, j);
+                if matches_glue_pair(ad_i, ad_j) {
                     self.glue_pairs.push(p);
                 } else if self.is_atom_in_ligand(i) || self.is_atom_in_ligand(j) {
                     self.inter_pairs.push(p);
@@ -807,24 +1013,39 @@ impl Model {
             ligand.pairs.clear();
         }
 
-        for i in 0..self.atoms.len() {
+        let n_atoms = self.atoms.len();
+        let n_types = num_atom_types(self.atom_typing_used);
+        let cg_mask = self.compute_cg_masks();
+        let mut bonded_stamps = vec![0u32; n_atoms];
+        let mut stamp = 0u32;
+
+        for i in 0..n_atoms {
+            let t1 = self.atoms[i].base.atom_type.get(self.atom_typing_used);
+            if t1 >= n_types {
+                continue;
+            }
             let i_lig = self.find_ligand(i);
-            let bonded_atoms = self.bonded_to(i, 3);
-            for j in (i + 1)..self.atoms.len() {
-                if *mobility.get(i, j) != DistanceType::Variable || bonded_atoms.contains(&j) {
+            let mask_i = cg_mask[i];
+            let ad_i = self.atoms[i].base.atom_type.ad;
+            stamp += 1;
+            self.mark_bonded_within(i, 3, &mut bonded_stamps, stamp);
+            for j in (i + 1)..n_atoms {
+                if *mobility.get(i, j) != DistanceType::Variable || bonded_stamps[j] == stamp {
                     continue;
                 }
-                if self.is_closure_clash(i, j) || self.is_unmatched_closure_dummy(i, j) {
+                let ad_j = self.atoms[j].base.atom_type.ad;
+                if ((mask_i & cg_mask[j]) != 0 && !matches_glue_pair(ad_i, ad_j))
+                    || unmatched_closure_dummy(ad_i, ad_j)
+                {
                     continue;
                 }
-                let t1 = self.atoms[i].base.atom_type.get(self.atom_typing_used);
                 let t2 = self.atoms[j].base.atom_type.get(self.atom_typing_used);
-                let n = num_atom_types(self.atom_typing_used);
-                if t1 >= n || t2 >= n {
+                if t2 >= n_types {
                     continue;
                 }
-                let ip = InteractingPair::new(triangular_matrix_index_permissive(n, t1, t2), i, j);
-                if self.is_glue_pair(i, j) {
+                let ip =
+                    InteractingPair::new(triangular_matrix_index_permissive(n_types, t1, t2), i, j);
+                if matches_glue_pair(ad_i, ad_j) {
                     self.glue_pairs.push(ip);
                 } else if let Some(ligand_index) = i_lig {
                     if self.find_ligand(j) == Some(ligand_index) {
@@ -838,28 +1059,38 @@ impl Model {
     }
 
     pub fn write_model(&self, model_number: usize, remark: &str) -> String {
-        let mut out = format!("MODEL {model_number}\n{remark}");
+        let mut estimated = 32 + remark.len();
         for ligand in &self.ligands {
-            out.push_str(&self.write_context(&ligand.context));
+            for line in &ligand.context {
+                estimated += line.text.len() + 1;
+            }
         }
         if !self.flex.is_empty() {
-            out.push_str(&self.write_context(&self.flex_context));
+            for line in &self.flex_context {
+                estimated += line.text.len() + 1;
+            }
+        }
+        let mut out = String::with_capacity(estimated);
+        let _ = write!(&mut out, "MODEL {model_number}\n{remark}");
+        for ligand in &self.ligands {
+            self.write_context_into(&ligand.context, &mut out);
+        }
+        if !self.flex.is_empty() {
+            self.write_context_into(&self.flex_context, &mut out);
         }
         out.push_str("ENDMDL\n");
         out
     }
 
-    fn write_context(&self, context: &Context) -> String {
-        let mut out = String::new();
+    fn write_context_into(&self, context: &Context, out: &mut String) {
         for line in context {
             if let Some(index) = line.atom_index {
-                out.push_str(&coords_to_pdbqt_string(self.coords[index], &line.text));
+                push_pdbqt_coords_line(out, self.coords[index], &line.text);
             } else {
                 out.push_str(&line.text);
             }
             out.push('\n');
         }
-        out
     }
 
     fn write_derivatives(&self, g: &mut Change) {
@@ -910,68 +1141,58 @@ impl Model {
         })
     }
 
-    fn bonded_to(&self, atom_index: usize, depth: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        self.bonded_to_rec(atom_index, depth, &mut out);
-        out
-    }
-
-    fn bonded_to_rec(&self, atom_index: usize, depth: usize, out: &mut Vec<usize>) {
-        if out.contains(&atom_index) {
+    fn mark_bonded_within(&self, atom_index: usize, depth: usize, stamps: &mut [u32], stamp: u32) {
+        if stamps[atom_index] == stamp {
             return;
         }
-        out.push(atom_index);
+        stamps[atom_index] = stamp;
         if depth == 0 {
             return;
         }
         for bond in &self.atoms[atom_index].bonds {
             if !bond.connected_atom_index.in_grid {
-                self.bonded_to_rec(bond.connected_atom_index.i, depth - 1, out);
+                self.mark_bonded_within(bond.connected_atom_index.i, depth - 1, stamps, stamp);
             }
         }
     }
 
-    fn is_glue_pair(&self, i: usize, j: usize) -> bool {
-        matches_glue_pair(
-            self.atoms[i].base.atom_type.ad,
-            self.atoms[j].base.atom_type.ad,
-        )
+    fn compute_cg_masks(&self) -> Vec<u8> {
+        let mut masks = vec![0u8; self.atoms.len()];
+        for (i, atom) in self.atoms.iter().enumerate() {
+            let mut mask = cg_bit(atom.base.atom_type.ad);
+            for bond in &atom.bonds {
+                if !bond.connected_atom_index.in_grid {
+                    mask |= cg_bit(self.atoms[bond.connected_atom_index.i].base.atom_type.ad);
+                }
+            }
+            masks[i] = mask;
+        }
+        masks
     }
 
-    fn is_unmatched_closure_dummy(&self, i: usize, j: usize) -> bool {
-        unmatched_closure_dummy(
-            self.atoms[i].base.atom_type.ad,
-            self.atoms[j].base.atom_type.ad,
-        )
-    }
-
+    #[cfg(test)]
     fn is_closure_clash(&self, i: usize, j: usize) -> bool {
         let t1 = self.atoms[i].base.atom_type.ad;
         let t2 = self.atoms[j].base.atom_type.ad;
         if matches_glue_pair(t1, t2) {
             return false;
         }
-        let neighbors_i = self.bonded_to(i, 1);
-        let neighbors_j = self.bonded_to(j, 1);
-        let mut i_has = [false; 4];
-        for index in neighbors_i {
-            match self.atoms[index].base.atom_type.ad {
-                AD_TYPE_CG0 => i_has[0] = true,
-                AD_TYPE_CG1 => i_has[1] = true,
-                AD_TYPE_CG2 => i_has[2] = true,
-                AD_TYPE_CG3 => i_has[3] = true,
-                _ => {}
+        let mut mask_i = cg_bit(t1);
+        for bond in &self.atoms[i].bonds {
+            if !bond.connected_atom_index.in_grid {
+                mask_i |= cg_bit(self.atoms[bond.connected_atom_index.i].base.atom_type.ad);
             }
         }
-        neighbors_j.into_iter().any(|index| {
-            matches!(
-                (self.atoms[index].base.atom_type.ad, i_has),
-                (AD_TYPE_CG0, [true, _, _, _])
-                    | (AD_TYPE_CG1, [_, true, _, _])
-                    | (AD_TYPE_CG2, [_, _, true, _])
-                    | (AD_TYPE_CG3, [_, _, _, true])
-            )
-        })
+        if mask_i == 0 {
+            return false;
+        }
+        let mut mask_j = cg_bit(t2);
+        for bond in &self.atoms[j].bonds {
+            if !bond.connected_atom_index.in_grid {
+                mask_j |= cg_bit(self.atoms[bond.connected_atom_index.i].base.atom_type.ad);
+            }
+        }
+        (mask_i & mask_j) != 0
     }
 
     fn clash_penalty_aux(&self, pairs: &[InteractingPair]) -> Fl {
@@ -1027,7 +1248,9 @@ impl SzvGridModel for Model {
     }
 
     fn grid_atoms(&self) -> &[Atom] {
-        &self.grid_atoms
+        self.shared_grid_atoms
+            .as_deref()
+            .unwrap_or(&self.grid_atoms)
     }
 }
 
@@ -1047,7 +1270,7 @@ impl CacheModel for Model {
     }
 
     fn atoms(&self) -> &[Atom] {
-        &self.atoms
+        self.shared_atoms.as_deref().unwrap_or(&self.atoms)
     }
 
     fn coords(&self) -> &[Vec3] {
@@ -1069,7 +1292,7 @@ impl NonCacheModel for Model {
     }
 
     fn atoms(&self) -> &[Atom] {
-        &self.atoms
+        self.shared_atoms.as_deref().unwrap_or(&self.atoms)
     }
 
     fn coords(&self) -> &[Vec3] {
@@ -1091,7 +1314,7 @@ impl Ad4CacheModel for Model {
     }
 
     fn atoms(&self) -> &[Atom] {
-        &self.atoms
+        self.shared_atoms.as_deref().unwrap_or(&self.atoms)
     }
 
     fn coords(&self) -> &[Vec3] {
@@ -1184,73 +1407,558 @@ impl crate::conf_independent::ConfIndependentModel for Model {
     }
 }
 
+/// Immutable search-time topology shared across worker threads via `Arc`.
+///
+/// Holds flattened kinematics (with unscored XS hydrogens excluded), CSR pair
+/// plans indexed in active-atom space, pre-resolved grid map types, heavy-atom
+/// index lists for RMSD/gyration radius, and lazily shared receptor grid atoms.
+#[derive(Debug)]
+pub struct SearchTopology {
+    pub kinematics: FlatKinematics,
+    pair_plan: PairPlan,
+    active_atoms: Arc<Vec<Atom>>,
+    shared_grid_atoms: OnceLock<Arc<Vec<Atom>>>,
+    active_xs_map_types: Vec<Option<u8>>,
+    active_to_model: Vec<usize>,
+    num_active_movable: usize,
+    num_active_total: usize,
+    initial_active_coords: Vec<Vec3>,
+    heavy_active_indices: Vec<u32>,
+    ligand_heavy_ranges: Vec<(u32, u32)>,
+    ligand_heavy_indices: Vec<u32>,
+    conf_size: ConfSize,
+    atom_typing: AtomTyping,
+}
+
+impl SearchTopology {
+    pub fn new(model: &Model, precalculate: &PrecalculateByAtom) -> Self {
+        let num_movable = model.num_movable_atoms;
+        let num_atoms = model.atoms.len();
+        let nat_xs = num_atom_types(AtomTyping::Xs);
+
+        let mut is_active_movable = vec![false; num_movable];
+        if model.atom_typing_used != AtomTyping::Xs {
+            is_active_movable.fill(true);
+        } else {
+            for (i, atom) in model.atoms[..num_movable].iter().enumerate() {
+                if canonical_xs_map_type(atom.base.atom_type.xs).is_some_and(|t| t < nat_xs)
+                    || atom.base.atom_type.el != EL_TYPE_H
+                {
+                    is_active_movable[i] = true;
+                }
+            }
+        }
+
+        // Guarantee every atom participating in any interacting pair is active,
+        // including immobile atoms referenced by flexible-residue or glue pairs.
+        let mut is_active_immobile = vec![false; num_atoms.saturating_sub(num_movable)];
+        let mut mark_pair_atom = |idx: usize| {
+            if idx < num_movable {
+                is_active_movable[idx] = true;
+            } else {
+                is_active_immobile[idx - num_movable] = true;
+            }
+        };
+        for ligand in &model.ligands {
+            for pair in &ligand.pairs {
+                mark_pair_atom(pair.a);
+                mark_pair_atom(pair.b);
+            }
+        }
+        for pair in model
+            .inter_pairs
+            .iter()
+            .chain(&model.other_pairs)
+            .chain(&model.glue_pairs)
+        {
+            mark_pair_atom(pair.a);
+            mark_pair_atom(pair.b);
+        }
+
+        // Preserve ascending original index order so grid summation, pair ordering,
+        // and per-node AtomRange contiguity remain 100% bit-exact.
+        let mut model_to_active = vec![None; num_atoms];
+        let mut active_to_model = Vec::new();
+        let mut active_atoms_vec = Vec::new();
+        let mut active_xs_map_types = Vec::new();
+        let mut initial_active_coords = Vec::new();
+        let mut heavy_active_indices = Vec::new();
+
+        for i in 0..num_movable {
+            if !is_active_movable[i] {
+                continue;
+            }
+            let active_idx = active_to_model.len();
+            model_to_active[i] = Some(active_idx);
+            active_to_model.push(i);
+            let src = &model.atoms[i];
+            active_atoms_vec.push(Atom {
+                base: src.base,
+                coords: src.coords,
+                bonds: Vec::new(),
+            });
+            let map_t = canonical_xs_map_type(src.base.atom_type.xs)
+                .filter(|&t| t < nat_xs)
+                .map(|t| t as u8);
+            active_xs_map_types.push(map_t);
+            initial_active_coords.push(model.coords[i]);
+            if src.base.atom_type.el != EL_TYPE_H {
+                heavy_active_indices
+                    .push(u32::try_from(active_idx).expect("active index fits u32"));
+            }
+        }
+        let num_active_movable = active_to_model.len();
+
+        for i in num_movable..num_atoms {
+            if !is_active_immobile[i - num_movable] {
+                continue;
+            }
+            let active_idx = active_to_model.len();
+            model_to_active[i] = Some(active_idx);
+            active_to_model.push(i);
+            initial_active_coords.push(model.coords[i]);
+        }
+        let num_active_total = active_to_model.len();
+
+        let mut ligand_heavy_ranges = Vec::with_capacity(model.ligands.len());
+        let mut ligand_heavy_indices = Vec::new();
+        for ligand in &model.ligands {
+            let start =
+                u32::try_from(ligand_heavy_indices.len()).expect("ligand heavy offset fits u32");
+            for i in ligand.range.begin..ligand.range.end {
+                if model.atoms[i].base.atom_type.el != EL_TYPE_H {
+                    let active_idx = model_to_active[i]
+                        .expect("heavy ligand atom must be active in SearchTopology");
+                    ligand_heavy_indices
+                        .push(u32::try_from(active_idx).expect("active index fits u32"));
+                }
+            }
+            let end =
+                u32::try_from(ligand_heavy_indices.len()).expect("ligand heavy offset fits u32");
+            ligand_heavy_ranges.push((start, end));
+        }
+
+        let ligand_bodies: Vec<&FlexibleBody> = model.ligands.iter().map(|l| &l.body).collect();
+        let flex_branches: Vec<&MainBranch> = model.flex.iter().map(|r| &r.branch).collect();
+        let kinematics = FlatKinematics::compile(
+            &ligand_bodies,
+            &flex_branches,
+            &model.atoms,
+            num_movable,
+            &is_active_movable,
+        );
+        let pair_plan =
+            PairPlan::new_active(model, precalculate, &model_to_active, num_active_total);
+        let conf_size = model.get_size();
+
+        Self {
+            kinematics,
+            pair_plan,
+            active_atoms: Arc::new(active_atoms_vec),
+            shared_grid_atoms: OnceLock::new(),
+            active_xs_map_types,
+            active_to_model,
+            num_active_movable,
+            num_active_total,
+            initial_active_coords,
+            heavy_active_indices,
+            ligand_heavy_ranges,
+            ligand_heavy_indices,
+            conf_size,
+            atom_typing: model.atom_typing_used,
+        }
+    }
+
+    pub fn with_shared_grid_atoms(self, grid_atoms: Arc<Vec<Atom>>) -> Self {
+        let _ = self.shared_grid_atoms.set(grid_atoms);
+        self
+    }
+
+    #[inline(always)]
+    pub fn num_active_movable(&self) -> usize {
+        self.num_active_movable
+    }
+
+    #[inline(always)]
+    pub fn num_active_total(&self) -> usize {
+        self.num_active_total
+    }
+
+    #[inline(always)]
+    pub fn active_xs_map_types(&self) -> &[Option<u8>] {
+        &self.active_xs_map_types
+    }
+
+    #[inline(always)]
+    pub fn active_to_model(&self) -> &[usize] {
+        &self.active_to_model
+    }
+
+    #[inline(always)]
+    pub fn conf_size(&self) -> &ConfSize {
+        &self.conf_size
+    }
+}
+
 pub struct SearchModel<'a, G> {
     pub model: Model,
     pub precalculate: &'a PrecalculateByAtom,
     pub grid: &'a G,
-    plan: std::sync::Arc<PairPlan>,
+    topology: Arc<SearchTopology>,
+    scratch_model: Model,
+    frames: Vec<FlatFrame>,
+    node_ft: Vec<ForceTorque>,
+    is_cloned: bool,
 }
 
 impl<'a, G> SearchModel<'a, G> {
-    pub fn new(model: Model, precalculate: &'a PrecalculateByAtom, grid: &'a G) -> Self {
-        let plan = std::sync::Arc::new(PairPlan::new(&model, precalculate));
+    pub fn new(mut model: Model, precalculate: &'a PrecalculateByAtom, grid: &'a G) -> Self {
+        let topology = Arc::new(SearchTopology::new(&model, precalculate));
+        // Zero inactive atom forces once so `self.model.minus_forces` matches
+        // `Model::eval_deriv_with_grid` bit-for-bit on skipped hydrogens.
+        for inactive in &topology.kinematics.inactive_atoms {
+            model.minus_forces[inactive.model_atom_idx as usize] = ZERO_VEC;
+        }
+        let frames = topology.kinematics.initial_frames();
+        let node_ft = vec![ForceTorque::default(); topology.kinematics.num_nodes()];
+        let scratch_model = Model::new_search_scratch(
+            topology.atom_typing,
+            topology.num_active_movable,
+            topology.initial_active_coords.clone(),
+            vec![ZERO_VEC; topology.num_active_total],
+            topology.active_atoms.clone(),
+            None,
+        );
         Self {
             model,
             precalculate,
             grid,
-            plan,
+            topology,
+            scratch_model,
+            frames,
+            node_ft,
+            is_cloned: false,
         }
+    }
+
+    /// Creates a lightweight search worker directly from a shared `SearchTopology`
+    /// without cloning a full `Model` (Wave 2 fast path).
+    pub fn from_shared(
+        topology: Arc<SearchTopology>,
+        precalculate: &'a PrecalculateByAtom,
+        grid: &'a G,
+    ) -> Self {
+        let frames = topology.kinematics.initial_frames();
+        let node_ft = vec![ForceTorque::default(); topology.kinematics.num_nodes()];
+        let shared_grid = topology.shared_grid_atoms.get().cloned();
+        let scratch_model = Model::new_search_scratch(
+            topology.atom_typing,
+            topology.num_active_movable,
+            topology.initial_active_coords.clone(),
+            vec![ZERO_VEC; topology.num_active_total],
+            topology.active_atoms.clone(),
+            shared_grid,
+        );
+        Self {
+            model: Model::new(topology.atom_typing),
+            precalculate,
+            grid,
+            topology,
+            scratch_model,
+            frames,
+            node_ft,
+            is_cloned: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn topology(&self) -> &Arc<SearchTopology> {
+        &self.topology
+    }
+
+    #[inline(always)]
+    pub fn active_coords(&self) -> &[Vec3] {
+        &self.scratch_model.coords
+    }
+
+    #[inline(always)]
+    pub fn active_minus_forces(&self) -> &[Vec3] {
+        &self.scratch_model.minus_forces
+    }
+
+    /// Copies heavy movable atom coordinates into `out`, reusing its capacity.
+    #[inline]
+    pub fn fill_heavy_atom_movable_coords(&self, out: &mut Vec<Vec3>) {
+        out.clear();
+        out.reserve(self.topology.heavy_active_indices.len());
+        let coords = &self.scratch_model.coords;
+        for &idx in &self.topology.heavy_active_indices {
+            out.push(coords[idx as usize]);
+        }
+    }
+
+    /// Reconstructs all movable coordinates (including skipped hydrogens) and
+    /// ligand root frames into `target` from this worker's current state.
+    pub fn sync_to_model(&self, target: &mut Model) {
+        let active_coords = &self.scratch_model.coords;
+        for (active_idx, &model_idx) in self.topology.active_to_model
+            [..self.topology.num_active_movable]
+            .iter()
+            .enumerate()
+        {
+            target.coords[model_idx] = active_coords[active_idx];
+        }
+        self.topology
+            .kinematics
+            .sync_inactive_coords(&self.frames, &mut target.coords);
+        for (lig_idx, &root_node) in self
+            .topology
+            .kinematics
+            .ligand_root_nodes
+            .iter()
+            .enumerate()
+        {
+            target.ligands[lig_idx].body.node.atom_frame.frame =
+                self.frames[root_node as usize].frame;
+        }
+    }
+
+    /// Direct XS grid evaluation fast path using pre-resolved map indices (Wave 2).
+    #[inline]
+    pub fn eval_deriv_with_grids(
+        &mut self,
+        grids: &[Option<&Grid>],
+        slope: Fl,
+        v: Vec3,
+        gradient: &mut Change,
+    ) -> Fl {
+        let mut e = 0.0;
+        let coords = &self.scratch_model.coords;
+        let forces = &mut self.scratch_model.minus_forces;
+        for (i, map_t) in self.topology.active_xs_map_types.iter().enumerate() {
+            if let Some(t) = *map_t {
+                if let Some(grid) = grids[t as usize] {
+                    let mut deriv = ZERO_VEC;
+                    e += grid.evaluate_with_deriv(coords[i], slope, v[1], &mut deriv);
+                    forces[i] = deriv;
+                } else {
+                    forces[i] = ZERO_VEC;
+                }
+            } else {
+                forces[i] = ZERO_VEC;
+            }
+        }
+        for set in &self.topology.pair_plan.sets {
+            e += set.eval_deriv(self.precalculate, v[set.v_index], coords, forces);
+        }
+        self.topology.kinematics.write_derivatives(
+            &self.frames,
+            coords,
+            forces,
+            &mut self.node_ft,
+            gradient,
+        );
+        e
+    }
+
+    /// Approximate `--precision fast` evaluation path using `FastGrid` (`f32` voxels).
+    #[inline]
+    pub fn eval_deriv_with_fast_grids(
+        &mut self,
+        grids: &[Option<&FastGrid>],
+        slope: Fl,
+        v: Vec3,
+        gradient: &mut Change,
+    ) -> Fl {
+        let mut e = 0.0;
+        let coords = &self.scratch_model.coords;
+        let forces = &mut self.scratch_model.minus_forces;
+        for (i, map_t) in self.topology.active_xs_map_types.iter().enumerate() {
+            if let Some(t) = *map_t {
+                if let Some(grid) = grids[t as usize] {
+                    let mut deriv = ZERO_VEC;
+                    e += grid.evaluate_with_deriv(coords[i], slope, v[1], &mut deriv);
+                    forces[i] = deriv;
+                } else {
+                    forces[i] = ZERO_VEC;
+                }
+            } else {
+                forces[i] = ZERO_VEC;
+            }
+        }
+        for set in &self.topology.pair_plan.sets {
+            e += set.eval_deriv(self.precalculate, v[set.v_index], coords, forces);
+        }
+        self.topology.kinematics.write_derivatives(
+            &self.frames,
+            coords,
+            forces,
+            &mut self.node_ft,
+            gradient,
+        );
+        e
+    }
+
+    /// Returns heap bytes owned exclusively by this `SearchModel` instance
+    /// (excluding shared `Arc<SearchTopology>` data).
+    pub fn owned_scratch_heap_bytes(&self) -> usize {
+        self.scratch_model.coords.capacity() * std::mem::size_of::<Vec3>()
+            + self.scratch_model.minus_forces.capacity() * std::mem::size_of::<Vec3>()
+            + self.scratch_model.atoms.capacity() * std::mem::size_of::<Atom>()
+            + self.scratch_model.grid_atoms.capacity() * std::mem::size_of::<Atom>()
+            + self.frames.capacity() * std::mem::size_of::<FlatFrame>()
+            + self.node_ft.capacity() * std::mem::size_of::<ForceTorque>()
+            + self.model.coords.capacity() * std::mem::size_of::<Vec3>()
+            + self.model.minus_forces.capacity() * std::mem::size_of::<Vec3>()
+            + self.model.atoms.capacity() * std::mem::size_of::<Atom>()
+            + self.model.grid_atoms.capacity() * std::mem::size_of::<Atom>()
     }
 }
 
 impl<G> Clone for SearchModel<'_, G> {
     fn clone(&self) -> Self {
+        // Lazily promote receptor `grid_atoms` into `Arc` once so `NonCache`
+        // keeps working on clones while every clone allocates only tiny scratch buffers.
+        let shared_grid = if let Some(shared) = self.topology.shared_grid_atoms.get() {
+            Some(shared.clone())
+        } else if !self.model.grid_atoms.is_empty() {
+            Some(
+                self.topology
+                    .shared_grid_atoms
+                    .get_or_init(|| Arc::new(self.model.grid_atoms.clone()))
+                    .clone(),
+            )
+        } else {
+            None
+        };
+
+        let scratch_model = Model::new_search_scratch(
+            self.topology.atom_typing,
+            self.topology.num_active_movable,
+            self.scratch_model.coords.clone(),
+            vec![ZERO_VEC; self.topology.num_active_total],
+            self.topology.active_atoms.clone(),
+            shared_grid,
+        );
         Self {
-            model: self.model.clone(),
+            model: Model::new(self.topology.atom_typing),
             precalculate: self.precalculate,
             grid: self.grid,
-            plan: self.plan.clone(),
+            topology: self.topology.clone(),
+            scratch_model,
+            frames: self.frames.clone(),
+            node_ft: vec![ForceTorque::default(); self.topology.kinematics.num_nodes()],
+            is_cloned: true,
         }
     }
 }
 
 impl<G: IGrid<Model>> QuasiNewtonModel for SearchModel<'_, G> {
+    #[inline]
     fn set_conf(&mut self, conf: &Conf) {
-        self.model.set(conf);
+        self.topology
+            .kinematics
+            .set_conf(conf, &mut self.frames, &mut self.scratch_model.coords);
+        if !self.is_cloned {
+            let active_coords = &self.scratch_model.coords;
+            for (active_idx, &model_idx) in self.topology.active_to_model
+                [..self.topology.num_active_movable]
+                .iter()
+                .enumerate()
+            {
+                self.model.coords[model_idx] = active_coords[active_idx];
+            }
+            if !self.topology.kinematics.inactive_atoms.is_empty() {
+                self.topology
+                    .kinematics
+                    .sync_inactive_coords(&self.frames, &mut self.model.coords);
+            }
+            for (lig_idx, &root_node) in self
+                .topology
+                .kinematics
+                .ligand_root_nodes
+                .iter()
+                .enumerate()
+            {
+                self.model.ligands[lig_idx].body.node.atom_frame.frame =
+                    self.frames[root_node as usize].frame;
+            }
+        }
     }
+
+    #[inline]
     fn eval_deriv(&mut self, v: Vec3, gradient: &mut Change) -> Fl {
         // Same terms, in the same order, as `Model::eval_deriv_with_grid`.
-        let model = &mut self.model;
-        let mut e = self.grid.eval_deriv(model, v[1]);
-        for set in &self.plan.sets {
-            e += set.eval_deriv(
-                self.precalculate,
-                v[set.v_index],
-                &model.coords,
-                &mut model.minus_forces,
+        let mut e = if !self.is_cloned && self.scratch_model.shared_grid_atoms.is_none() {
+            std::mem::swap(
+                &mut self.model.grid_atoms,
+                &mut self.scratch_model.grid_atoms,
             );
+            let grid_e = self.grid.eval_deriv(&mut self.scratch_model, v[1]);
+            std::mem::swap(
+                &mut self.model.grid_atoms,
+                &mut self.scratch_model.grid_atoms,
+            );
+            grid_e
+        } else {
+            self.grid.eval_deriv(&mut self.scratch_model, v[1])
+        };
+
+        let coords = &self.scratch_model.coords;
+        let forces = &mut self.scratch_model.minus_forces;
+        for set in &self.topology.pair_plan.sets {
+            e += set.eval_deriv(self.precalculate, v[set.v_index], coords, forces);
         }
-        model.write_derivatives(gradient);
+        self.topology.kinematics.write_derivatives(
+            &self.frames,
+            coords,
+            forces,
+            &mut self.node_ft,
+            gradient,
+        );
+
+        if !self.is_cloned {
+            for (active_idx, &model_idx) in self.topology.active_to_model.iter().enumerate() {
+                self.model.minus_forces[model_idx] = forces[active_idx];
+            }
+        }
         e
     }
 }
 
-/// One interacting-pair list prepared for the search inner loop.
+/// Branch-free curl scaling for `(energy, force)` matching `curl_with_derivative` bit-for-bit.
+#[inline(always)]
+fn curl_with_derivative_vec(energy: &mut Fl, derivative: &mut Vec3, v: Fl) {
+    let e = *energy;
+    let active = e > 0.0 && not_max(v);
+    let ratio = if v < EPSILON_FL {
+        0.0
+    } else {
+        v / (v + e.max(0.0))
+    };
+    let tmp = if active { ratio } else { 1.0 };
+    *energy = e * tmp;
+    *derivative *= sqr(tmp);
+}
+
 #[derive(Debug, Clone, Copy)]
-struct CompiledPair {
-    a: u32,
+struct CompiledTarget {
     b: u32,
     /// Start of this pair's table in `PrecalculateByAtom`'s flat storage.
     table: u32,
 }
 
+/// One interacting-pair list compiled into CSR groups `(a, start, end)` in
+/// evaluation order so the inner loop has no `a != current_a` branch and caches
+/// both `coord_a` and `force_a` in registers.
 #[derive(Debug)]
 struct CompiledPairSet {
-    pairs: Vec<CompiledPair>,
+    groups: Vec<(u32, u32, u32)>,
+    targets: Vec<CompiledTarget>,
     /// Which component of the curl vector `v` applies (0 = intra-ligand, 2 = others).
     v_index: usize,
     with_max_cutoff: bool,
-    /// Every atom index in `pairs` is below this bound.
+    /// Every atom index in `groups`/`targets` is below this bound.
     atom_bound: usize,
 }
 
@@ -1262,24 +1970,46 @@ struct PairPlan {
 }
 
 impl PairPlan {
-    fn new(model: &Model, p: &PrecalculateByAtom) -> Self {
+    fn new_active(
+        model: &Model,
+        p: &PrecalculateByAtom,
+        model_to_active: &[Option<usize>],
+        num_active_total: usize,
+    ) -> Self {
         let compile = |pairs: &[InteractingPair], v_index: usize, with_max_cutoff: bool| {
-            let compiled: Vec<_> = pairs
-                .iter()
-                .map(|pair| {
-                    assert!(pair.a < pair.b && pair.b < model.coords.len());
-                    CompiledPair {
-                        a: u32::try_from(pair.a).expect("atom index fits u32"),
-                        b: u32::try_from(pair.b).expect("atom index fits u32"),
-                        table: p.table_offset(pair.a, pair.b),
+            let mut groups: Vec<(u32, u32, u32)> = Vec::new();
+            let mut targets: Vec<CompiledTarget> = Vec::with_capacity(pairs.len());
+            let mut atom_bound = 0usize;
+
+            for pair in pairs {
+                assert!(pair.a < pair.b && pair.b < model.coords.len());
+                let active_a = model_to_active[pair.a].expect("pair.a must be active");
+                let active_b = model_to_active[pair.b].expect("pair.b must be active");
+                assert!(active_a < active_b && active_b < num_active_total);
+                atom_bound = atom_bound.max(active_b + 1);
+                let a_u32 = u32::try_from(active_a).expect("atom index fits u32");
+                let b_u32 = u32::try_from(active_b).expect("atom index fits u32");
+                let target_idx = u32::try_from(targets.len()).expect("target count fits u32");
+                targets.push(CompiledTarget {
+                    b: b_u32,
+                    table: p.table_offset(pair.a, pair.b),
+                });
+                match groups.last_mut() {
+                    Some(last) if last.0 == a_u32 => {
+                        last.2 = target_idx + 1;
                     }
-                })
-                .collect();
+                    _ => {
+                        groups.push((a_u32, target_idx, target_idx + 1));
+                    }
+                }
+            }
+
             CompiledPairSet {
-                atom_bound: pairs.iter().map(|pair| pair.b + 1).max().unwrap_or(0),
-                pairs: compiled,
+                groups,
+                targets,
                 v_index,
                 with_max_cutoff,
+                atom_bound,
             }
         };
         let mut sets = Vec::new();
@@ -1289,7 +2019,7 @@ impl PairPlan {
         sets.push(compile(&model.inter_pairs, 2, false));
         sets.push(compile(&model.other_pairs, 2, false));
         sets.push(compile(&model.glue_pairs, 2, true));
-        sets.retain(|set| !set.pairs.is_empty());
+        sets.retain(|set| !set.targets.is_empty());
         Self { sets }
     }
 }
@@ -1309,63 +2039,79 @@ impl CompiledPairSet {
         } else {
             p.cutoff_sqr()
         };
-        assert!(cutoff_sqr <= p.max_cutoff_sqr());
+        debug_assert!(cutoff_sqr <= p.max_cutoff_sqr());
         assert!(self.atom_bound <= coords.len() && self.atom_bound <= forces.len());
         let (smooth, factor) = (p.smooth_tables(), p.factor());
         let mut e = 0.0;
-        let mut current_a = usize::MAX;
-        let mut force_a = ZERO_VEC;
-        for pair in &self.pairs {
-            let (a, b) = (pair.a as usize, pair.b as usize);
-            if a != current_a {
-                if current_a != usize::MAX {
-                    // SAFETY: every index in `pairs` is < atom_bound <= forces.len().
-                    unsafe { *forces.get_unchecked_mut(current_a) = force_a };
+        for &(a_u32, start, end) in &self.groups {
+            let a = a_u32 as usize;
+            // SAFETY: every `a` in `groups` is < atom_bound <= coords.len(), forces.len().
+            let coord_a = unsafe { *coords.get_unchecked(a) };
+            let mut force_a = unsafe { *forces.get_unchecked(a) };
+            // SAFETY: `start..end` was built from `self.targets.len()`.
+            let group_targets = unsafe { self.targets.get_unchecked(start as usize..end as usize) };
+            for target in group_targets {
+                let b = target.b as usize;
+                // SAFETY: b < atom_bound <= coords.len().
+                let r = unsafe { *coords.get_unchecked(b) } - coord_a;
+                let r2 = r.norm_sqr();
+                if r2 < cutoff_sqr {
+                    let r2_factored = factor * r2;
+                    let i1 = r2_factored as usize;
+                    let rem = r2_factored - r2_factored.floor();
+                    let base = target.table as usize + i1;
+                    // SAFETY: r2 < cutoff_sqr <= max_cutoff_sqr, so i1 + 1 < n, the
+                    // per-table length, and `table` addresses a whole table.
+                    let (p1, p2) =
+                        unsafe { (*smooth.get_unchecked(base), *smooth.get_unchecked(base + 1)) };
+                    let v1 = F64x2::new(p1.0, p1.1);
+                    let v2 = F64x2::new(p2.0, p2.1);
+                    let interp = v1.add(F64x2::splat(rem).mul(v2.sub(v1)));
+                    let mut pair_e = interp.lo();
+                    let dor = interp.hi();
+                    let mut force = dor * r;
+                    curl_with_derivative_vec(&mut pair_e, &mut force, v);
+                    e += pair_e;
+                    force_a -= force;
+                    // SAFETY: b < atom_bound <= forces.len(); b != a since a < b.
+                    unsafe { *forces.get_unchecked_mut(b) += force };
                 }
-                current_a = a;
-                force_a = unsafe { *forces.get_unchecked(a) };
             }
-            // SAFETY: a, b < atom_bound <= coords.len() (checked above).
-            let r = unsafe { *coords.get_unchecked(b) - *coords.get_unchecked(a) };
-            let r2 = r.norm_sqr();
-            if r2 < cutoff_sqr {
-                let r2_factored = factor * r2;
-                let i1 = r2_factored as usize;
-                let rem = r2_factored - i1 as Fl;
-                let base = pair.table as usize + i1;
-                // SAFETY: r2 < cutoff_sqr <= max_cutoff_sqr, so i1 + 1 < n, the
-                // per-table length, and `table` addresses a whole table.
-                let (p1, p2) =
-                    unsafe { (*smooth.get_unchecked(base), *smooth.get_unchecked(base + 1)) };
-                let pair_e = p1.0 + rem * (p2.0 - p1.0);
-                let dor = p1.1 + rem * (p2.1 - p1.1);
-                let mut pair_e = pair_e;
-                let mut force = dor * r;
-                curl_with_derivative(&mut pair_e, &mut force, v);
-                e += pair_e;
-                force_a -= force;
-                // SAFETY: b < atom_bound <= forces.len(); b != current_a since a < b.
-                unsafe { *forces.get_unchecked_mut(b) += force };
-            }
-        }
-        if current_a != usize::MAX {
-            forces[current_a] = force_a;
+            // SAFETY: a < atom_bound <= forces.len().
+            unsafe { *forces.get_unchecked_mut(a) = force_a };
         }
         e
     }
 }
 
 impl<G> GyrationRadiusModel for SearchModel<'_, G> {
+    #[inline]
     fn gyration_radius(&self, index: usize) -> Fl {
-        self.model.gyration_radius(index)
+        let root_node = self.topology.kinematics.ligand_root_nodes[index] as usize;
+        let origin = self.frames[root_node].frame.origin();
+        let (start, end) = self.topology.ligand_heavy_ranges[index];
+        let indices = &self.topology.ligand_heavy_indices[start as usize..end as usize];
+        if indices.is_empty() {
+            return 0.0;
+        }
+        let coords = &self.scratch_model.coords;
+        let mut acc = 0.0;
+        for &active_idx in indices {
+            acc += vec_distance_sqr(coords[active_idx as usize], origin);
+        }
+        (acc / indices.len() as Fl).sqrt()
     }
 }
 impl<G: IGrid<Model>> MonteCarloModel for SearchModel<'_, G> {
+    #[inline]
     fn size(&self) -> ConfSize {
-        self.model.get_size()
+        self.topology.conf_size.clone()
     }
+    #[inline]
     fn heavy_atom_movable_coords(&self) -> Vec<Vec3> {
-        self.model.get_heavy_atom_movable_coords()
+        let mut out = Vec::with_capacity(self.topology.heavy_active_indices.len());
+        self.fill_heavy_atom_movable_coords(&mut out);
+        out
     }
 }
 
@@ -1434,19 +2180,28 @@ pub fn pairwise_clash_penalty(r: Fl, covalent_r: Fl) -> Fl {
 }
 
 pub fn coords_to_pdbqt_string(coords: Vec3, line: &str) -> String {
-    let mut out = line.to_string();
-    write_pdbqt_coord(&mut out, 31, coords[0]);
-    write_pdbqt_coord(&mut out, 39, coords[1]);
-    write_pdbqt_coord(&mut out, 47, coords[2]);
+    let mut out = String::with_capacity(line.len());
+    push_pdbqt_coords_line(&mut out, coords, line);
     out
 }
 
-fn write_pdbqt_coord(line: &mut String, one_based: usize, value: Fl) {
-    assert!(one_based > 0);
-    let start = one_based - 1;
-    assert!(line.len() >= start + 8);
-    let formatted = format!("{value:8.3}");
-    line.replace_range(start..start + 8, &formatted);
+#[inline]
+fn push_pdbqt_coords_line(out: &mut String, coords: Vec3, line: &str) {
+    assert!(line.len() >= 54);
+    out.push_str(&line[..30]);
+    let _ = write!(out, "{:8.3}{:8.3}{:8.3}", coords[0], coords[1], coords[2]);
+    out.push_str(&line[54..]);
+}
+
+#[inline(always)]
+fn cg_bit(ad: usize) -> u8 {
+    match ad {
+        AD_TYPE_CG0 => 1 << 0,
+        AD_TYPE_CG1 => 1 << 1,
+        AD_TYPE_CG2 => 1 << 2,
+        AD_TYPE_CG3 => 1 << 3,
+        _ => 0,
+    }
 }
 
 fn flexible_body_atom_range(body: &FlexibleBody) -> crate::tree::AtomRange {
@@ -1607,5 +2362,583 @@ mod tests {
         let line = "ATOM      1  C   LIG A   1       0.000   0.000   0.000  0.00  0.00    +0.000 C";
         let out = coords_to_pdbqt_string(Vec3::new(1.25, -2.5, 3.75), line);
         assert_eq!(&out[30..54], "   1.250  -2.500   3.750");
+    }
+
+    fn example_fixture(path: &str) -> String {
+        format!(
+            "{}/../../reference/example/{path}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn vina_scoring() -> crate::scoring_function::ScoringFunction {
+        crate::scoring_function::ScoringFunction::new(
+            crate::scoring_function::ScoringFunctionChoice::Vina,
+            vec![
+                -0.035579,
+                -0.005156,
+                0.840245,
+                -0.035069,
+                -0.587439,
+                50.0,
+                5.0 * 0.05846 / 0.1 - 1.0,
+            ],
+        )
+    }
+
+    fn grid_dims_from_center_size(
+        center: Vec3,
+        size: Vec3,
+        spacing: Fl,
+    ) -> crate::grid_dim::GridDims {
+        let mut gd = [crate::grid_dim::GridDim::disabled(); 3];
+        for i in 0..3 {
+            let n = (size[i] / spacing).ceil() as usize;
+            let span = n as Fl * spacing;
+            gd[i] =
+                crate::grid_dim::GridDim::new(center[i] - 0.5 * span, center[i] + 0.5 * span, n);
+        }
+        gd
+    }
+
+    #[test]
+    fn curl_with_derivative_vec_matches_reference_bitwise() {
+        let energies = [-100.0, -1.5, -0.0, 0.0, 1e-12, 0.5, 10.0, 1e6, 1e15];
+        let vs = [0.0, 1e-18, 1e-10, 1.5, 10.0, 1000.0, MAX_FL];
+        let base_deriv = Vec3::new(-3.25, 0.0, 7.125);
+        for &e0 in &energies {
+            for &v in &vs {
+                let mut e_ref = e0;
+                let mut d_ref = base_deriv;
+                curl_with_derivative(&mut e_ref, &mut d_ref, v);
+
+                let mut e_fast = e0;
+                let mut d_fast = base_deriv;
+                curl_with_derivative_vec(&mut e_fast, &mut d_fast, v);
+
+                assert_eq!(e_fast.to_bits(), e_ref.to_bits(), "e={e0}, v={v}");
+                assert_eq!(
+                    d_fast.data.map(Fl::to_bits),
+                    d_ref.data.map(Fl::to_bits),
+                    "e={e0}, v={v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_model_and_clone_match_model_bitwise_on_1iep_cache_and_non_cache() {
+        use crate::parse_pdbqt::{parse_ligand_pdbqt_from_file, parse_receptor_pdbqt};
+        use crate::precalculate::Precalculate;
+        use crate::random::Rng64;
+
+        let mut model = parse_receptor_pdbqt(
+            &example_fixture("basic_docking/solution/1iep_receptor.pdbqt"),
+            "",
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        let ligand = parse_ligand_pdbqt_from_file(
+            &example_fixture("basic_docking/solution/1iep_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        model.append(&ligand);
+
+        let sf = vina_scoring();
+        let p_atom = PrecalculateByAtom::new(&sf, &model, MAX_FL, 32.0);
+        let p_type = Precalculate::new(&sf, MAX_FL, 32.0);
+        let gd = grid_dims_from_center_size(
+            Vec3::new(15.19, 53.903, 16.917),
+            Vec3::new(20.0, 20.0, 20.0),
+            0.375,
+        );
+        let mut cache = Cache::with_dims(gd, 1e6);
+        let types = model.get_movable_atom_types(AtomTyping::Xs);
+        cache.populate_with_threads(&model, &p_type, &types, 2);
+        let non_cache = NonCache::new(&model, gd, p_type, 1e6);
+
+        let mut search = SearchModel::new(model.clone(), &p_atom, &cache);
+        // 1iep ligand has polar hydrogens; active search atoms must skip them.
+        assert!(
+            search.topology().num_active_movable() < model.num_movable_atoms(),
+            "expected unscored hydrogens to be skipped: active={} vs total={}",
+            search.topology().num_active_movable(),
+            model.num_movable_atoms()
+        );
+
+        let mut cloned = search.clone();
+        assert!(
+            cloned.owned_scratch_heap_bytes() < 5120,
+            "cloned SearchModel scratch too large: {} bytes",
+            cloned.owned_scratch_heap_bytes()
+        );
+
+        let mut from_shared = SearchModel::from_shared(search.topology().clone(), &p_atom, &cache);
+
+        let mut nc_search = SearchModel::new(model.clone(), &p_atom, &non_cache);
+        let mut nc_cloned = nc_search.clone();
+        assert!(nc_cloned.owned_scratch_heap_bytes() < 5120);
+
+        // Prepare FastGrid array for --precision fast parity check.
+        let exact_grids: Vec<Option<&Grid>> =
+            (0..XS_TYPE_SIZE).map(|t| cache.grid_for_type(t)).collect();
+        let owned_fast_grids: Vec<Option<FastGrid>> = exact_grids
+            .iter()
+            .map(|g| g.map(FastGrid::from_grid))
+            .collect();
+        let fast_grids: Vec<Option<&FastGrid>> =
+            owned_fast_grids.iter().map(|g| g.as_ref()).collect();
+
+        let size = model.get_size();
+        let (c1, c2) = (cache.corner1(), cache.corner2());
+        let mut rng = Rng64::new(17);
+        let mut reference = model.clone();
+
+        for k in 0..50 {
+            let mut conf = Conf::new(&size);
+            conf.randomize(c1, c2, &mut rng);
+            let hunt = if k % 2 == 0 {
+                Vec3::new(1000.0, 1000.0, 1000.0)
+            } else {
+                Vec3::new(10.0, 10.0, 10.0)
+            };
+
+            let mut g_ref = Change::new(&size);
+            let mut g_s = Change::new(&size);
+            let mut g_c = Change::new(&size);
+            let mut g_sh = Change::new(&size);
+            let mut g_direct = Change::new(&size);
+            let mut g_f32 = Change::new(&size);
+
+            reference.set(&conf);
+            let e_ref = reference.eval_deriv_with_grid(&p_atom, &cache, hunt, &mut g_ref);
+
+            search.set_conf(&conf);
+            let e_s = search.eval_deriv(hunt, &mut g_s);
+
+            cloned.set_conf(&conf);
+            let e_c = cloned.eval_deriv(hunt, &mut g_c);
+
+            from_shared.set_conf(&conf);
+            let e_sh = from_shared.eval_deriv(hunt, &mut g_sh);
+            let e_direct =
+                from_shared.eval_deriv_with_grids(&exact_grids, 1e6, hunt, &mut g_direct);
+            let e_f32 = from_shared.eval_deriv_with_fast_grids(&fast_grids, 1e6, hunt, &mut g_f32);
+
+            assert_eq!(e_s.to_bits(), e_ref.to_bits(), "search cache e at {k}");
+            assert_eq!(g_s, g_ref, "search cache g at {k}");
+            assert_eq!(e_c.to_bits(), e_ref.to_bits(), "cloned cache e at {k}");
+            assert_eq!(g_c, g_ref, "cloned cache g at {k}");
+            assert_eq!(
+                e_sh.to_bits(),
+                e_ref.to_bits(),
+                "from_shared cache e at {k}"
+            );
+            assert_eq!(g_sh, g_ref, "from_shared cache g at {k}");
+            assert_eq!(e_direct.to_bits(), e_ref.to_bits(), "direct grids e at {k}");
+            assert_eq!(g_direct, g_ref, "direct grids g at {k}");
+            assert!(
+                (e_f32 - e_ref).abs() < 1e-3,
+                "fast_grids e diff too large at {k}: {e_f32} vs {e_ref}"
+            );
+
+            // Gyration radius and heavy atom coordinates match bit-for-bit.
+            assert_eq!(
+                cloned.gyration_radius(0).to_bits(),
+                reference.gyration_radius(0).to_bits()
+            );
+            assert_eq!(
+                cloned.heavy_atom_movable_coords(),
+                reference.get_heavy_atom_movable_coords()
+            );
+
+            // Synced model coordinates (including skipped hydrogens) match bit-for-bit.
+            assert!(search
+                .model
+                .coords
+                .iter()
+                .zip(&reference.coords)
+                .all(|(a, b)| a.data.map(Fl::to_bits) == b.data.map(Fl::to_bits)));
+
+            // NonCache parity on both uncloned and cloned SearchModel!
+            let mut g_nc_ref = Change::new(&size);
+            let mut g_nc_s = Change::new(&size);
+            let mut g_nc_c = Change::new(&size);
+            let e_nc_ref = reference.eval_deriv_with_grid(&p_atom, &non_cache, hunt, &mut g_nc_ref);
+            nc_search.set_conf(&conf);
+            let e_nc_s = nc_search.eval_deriv(hunt, &mut g_nc_s);
+            nc_cloned.set_conf(&conf);
+            let e_nc_c = nc_cloned.eval_deriv(hunt, &mut g_nc_c);
+
+            assert_eq!(e_nc_s.to_bits(), e_nc_ref.to_bits(), "non_cache e at {k}");
+            assert_eq!(g_nc_s, g_nc_ref, "non_cache g at {k}");
+            assert_eq!(
+                e_nc_c.to_bits(),
+                e_nc_ref.to_bits(),
+                "cloned non_cache e at {k}"
+            );
+            assert_eq!(g_nc_c, g_nc_ref, "cloned non_cache g at {k}");
+        }
+    }
+
+    #[test]
+    fn search_model_matches_model_bitwise_on_flexible_and_macrocycle() {
+        use crate::parse_pdbqt::{parse_ligand_pdbqt_from_file, parse_receptor_pdbqt};
+        use crate::precalculate::Precalculate;
+        use crate::random::Rng64;
+
+        let sf = vina_scoring();
+        let p_type = Precalculate::new(&sf, MAX_FL, 32.0);
+
+        // 1) Flexible receptor + ligand (includes flex trees and immobile atoms in other_pairs).
+        let mut flex_model = parse_receptor_pdbqt(
+            &example_fixture("flexible_docking/solution/1fpu_receptor_rigid.pdbqt"),
+            &example_fixture("flexible_docking/solution/1fpu_receptor_flex.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        let flex_lig = parse_ligand_pdbqt_from_file(
+            &example_fixture("flexible_docking/solution/1iep_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        flex_model.append(&flex_lig);
+        assert!(flex_model.num_atoms() > flex_model.num_movable_atoms());
+        assert!(!flex_model.flex.is_empty());
+
+        let flex_gd = grid_dims_from_center_size(
+            Vec3::new(15.19, 53.903, 16.917),
+            Vec3::new(20.0, 20.0, 20.0),
+            0.375,
+        );
+        let mut flex_cache = Cache::with_dims(flex_gd, 1e6);
+        let flex_types = flex_model.get_movable_atom_types(AtomTyping::Xs);
+        flex_cache.populate_with_threads(&flex_model, &p_type, &flex_types, 2);
+        let flex_p = PrecalculateByAtom::new(&sf, &flex_model, MAX_FL, 32.0);
+
+        let mut flex_search = SearchModel::new(flex_model.clone(), &flex_p, &flex_cache);
+        let mut flex_cloned = flex_search.clone();
+        let mut flex_ref = flex_model.clone();
+        let flex_size = flex_model.get_size();
+        let mut rng = Rng64::new(31);
+        for k in 0..40 {
+            let mut conf = Conf::new(&flex_size);
+            conf.randomize(flex_cache.corner1(), flex_cache.corner2(), &mut rng);
+            let hunt = Vec3::new(10.0, 10.0, 10.0);
+            let (mut g_ref, mut g_s, mut g_c) = (
+                Change::new(&flex_size),
+                Change::new(&flex_size),
+                Change::new(&flex_size),
+            );
+            flex_ref.set(&conf);
+            let e_ref = flex_ref.eval_deriv_with_grid(&flex_p, &flex_cache, hunt, &mut g_ref);
+            flex_search.set_conf(&conf);
+            let e_s = flex_search.eval_deriv(hunt, &mut g_s);
+            flex_cloned.set_conf(&conf);
+            let e_c = flex_cloned.eval_deriv(hunt, &mut g_c);
+            assert_eq!(e_s.to_bits(), e_ref.to_bits(), "flex e at {k}");
+            assert_eq!(g_s, g_ref, "flex g at {k}");
+            assert_eq!(e_c.to_bits(), e_ref.to_bits(), "flex cloned e at {k}");
+            assert_eq!(g_c, g_ref, "flex cloned g at {k}");
+        }
+
+        // 2) Macrocycle ligand (includes glue_pairs, CG0..CG3, G0..G3).
+        let mut macro_model = parse_receptor_pdbqt(
+            &example_fixture("docking_with_macrocycles/solution/BACE_1_receptor.pdbqt"),
+            "",
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        let macro_lig = parse_ligand_pdbqt_from_file(
+            &example_fixture("docking_with_macrocycles/solution/BACE_1_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        macro_model.append(&macro_lig);
+        assert!(!macro_model.glue_pairs.is_empty());
+
+        let macro_gd = grid_dims_from_center_size(
+            Vec3::new(30.402, 4.948, 16.017),
+            Vec3::new(20.0, 20.0, 20.0),
+            0.375,
+        );
+        let mut macro_cache = Cache::with_dims(macro_gd, 1e6);
+        let macro_types = macro_model.get_movable_atom_types(AtomTyping::Xs);
+        macro_cache.populate_with_threads(&macro_model, &p_type, &macro_types, 2);
+        let macro_p = PrecalculateByAtom::new(&sf, &macro_model, MAX_FL, 32.0);
+
+        let mut macro_search = SearchModel::new(macro_model.clone(), &macro_p, &macro_cache);
+        let mut macro_cloned = macro_search.clone();
+        let mut macro_ref = macro_model.clone();
+        let macro_size = macro_model.get_size();
+        for k in 0..40 {
+            let mut conf = Conf::new(&macro_size);
+            conf.randomize(macro_cache.corner1(), macro_cache.corner2(), &mut rng);
+            let hunt = Vec3::new(1000.0, 1000.0, 1000.0);
+            let (mut g_ref, mut g_s, mut g_c) = (
+                Change::new(&macro_size),
+                Change::new(&macro_size),
+                Change::new(&macro_size),
+            );
+            macro_ref.set(&conf);
+            let e_ref = macro_ref.eval_deriv_with_grid(&macro_p, &macro_cache, hunt, &mut g_ref);
+            macro_search.set_conf(&conf);
+            let e_s = macro_search.eval_deriv(hunt, &mut g_s);
+            macro_cloned.set_conf(&conf);
+            let e_c = macro_cloned.eval_deriv(hunt, &mut g_c);
+            assert_eq!(e_s.to_bits(), e_ref.to_bits(), "macro e at {k}");
+            assert_eq!(g_s, g_ref, "macro g at {k}");
+            assert_eq!(e_c.to_bits(), e_ref.to_bits(), "macro cloned e at {k}");
+            assert_eq!(g_c, g_ref, "macro cloned g at {k}");
+        }
+    }
+
+    #[test]
+    fn assign_bonds_dense_grid_matches_reference_implementation() {
+        // Build a model with rigid grid atoms, movable ligand atoms, and immobile atoms.
+        let mut model = Model::new(AtomTyping::Xs);
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_C,
+            AD_TYPE_C,
+            XS_TYPE_C_H,
+            Vec3::new(0.0, 0.0, 0.0),
+        ));
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_C,
+            AD_TYPE_C,
+            XS_TYPE_C_H,
+            Vec3::new(1.5, 0.0, 0.0),
+        ));
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_O,
+            AD_TYPE_OA,
+            XS_TYPE_O_A,
+            Vec3::new(2.9, 0.0, 0.0),
+        ));
+        // Collinear closer atom that must block a bond between grid 0 and grid 2.
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_H,
+            AD_TYPE_HD,
+            XS_TYPE_SIZE,
+            Vec3::new(2.9, 1.0, 0.0),
+        ));
+        // Distant atom > 4 Å away.
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_N,
+            AD_TYPE_N,
+            XS_TYPE_N_P,
+            Vec3::new(10.0, -5.0, 8.0),
+        ));
+        model.push_grid_atom(typed_atom(
+            EL_TYPE_C,
+            AD_TYPE_C,
+            XS_TYPE_C_H,
+            Vec3::new(11.4, -5.0, 8.0),
+        ));
+
+        // Movable atoms (0..3) and an immobile atom (3) bonded to grid & movable atoms.
+        model.push_atom(
+            typed_atom(EL_TYPE_C, AD_TYPE_C, XS_TYPE_C_H, Vec3::new(0.0, 5.0, 0.0)),
+            true,
+        );
+        model.push_atom(
+            typed_atom(EL_TYPE_C, AD_TYPE_C, XS_TYPE_C_H, Vec3::new(1.5, 5.0, 0.0)),
+            true,
+        );
+        model.push_atom(
+            typed_atom(EL_TYPE_O, AD_TYPE_OA, XS_TYPE_O_A, Vec3::new(2.8, 5.0, 0.0)),
+            true,
+        );
+        model.push_atom(
+            typed_atom(EL_TYPE_C, AD_TYPE_C, XS_TYPE_C_H, Vec3::new(0.0, 1.5, 0.0)),
+            false,
+        );
+
+        let mut mobility = DistanceTypeMatrix::new(model.atoms.len(), DistanceType::Variable);
+        *mobility.get_mut(0, 1) = DistanceType::Rotor;
+        *mobility.get_mut(1, 2) = DistanceType::Fixed;
+        *mobility.get_mut(0, 3) = DistanceType::Fixed;
+
+        let mut reference = model.clone();
+        model.assign_bonds(&mobility);
+
+        // Naive O(N^2) reference assign_bonds.
+        for atom in reference.grid_atoms.iter_mut().chain(&mut reference.atoms) {
+            atom.bonds.clear();
+        }
+        let n = reference.grid_atoms.len() + reference.atoms.len();
+        for i in 0..n {
+            let a = reference.sz_to_atom_index(i);
+            let radius = if reference.get_atom_ref(a).base.atom_type.ad < AD_TYPE_SIZE {
+                ad_type_property(reference.get_atom_ref(a).base.atom_type.ad).covalent_radius
+            } else {
+                max_covalent_radius()
+            };
+            let cutoff = sqr(1.1 * (radius + max_covalent_radius()));
+            let relevant: Vec<usize> = (0..n)
+                .filter(|&j| {
+                    j != i
+                        && reference.distance_type_between(
+                            &mobility,
+                            a,
+                            reference.sz_to_atom_index(j),
+                        ) != DistanceType::Variable
+                        && reference.distance_sqr_between(a, reference.sz_to_atom_index(j)) < cutoff
+                })
+                .collect();
+            for &j in &relevant {
+                if j <= i {
+                    continue;
+                }
+                let b = reference.sz_to_atom_index(j);
+                let length = reference
+                    .get_atom_ref(a)
+                    .base
+                    .atom_type
+                    .optimal_covalent_bond_length(reference.get_atom_ref(b).base.atom_type);
+                let r2 = reference.distance_sqr_between(a, b);
+                let between = relevant.iter().any(|&k| {
+                    let c = reference.sz_to_atom_index(k);
+                    c != a
+                        && c != b
+                        && reference.distance_type_between(&mobility, a, c)
+                            != DistanceType::Variable
+                        && reference.distance_type_between(&mobility, b, c)
+                            != DistanceType::Variable
+                        && reference.distance_sqr_between(a, c) < r2
+                        && reference.distance_sqr_between(b, c) < r2
+                });
+                if r2 < sqr(1.1 * length) && !between {
+                    let rotor =
+                        reference.distance_type_between(&mobility, a, b) == DistanceType::Rotor;
+                    reference
+                        .get_atom_mut(a)
+                        .bonds
+                        .push(Bond::new(b, r2.sqrt(), rotor));
+                    reference
+                        .get_atom_mut(b)
+                        .bonds
+                        .push(Bond::new(a, r2.sqrt(), rotor));
+                }
+            }
+        }
+
+        assert_eq!(model.grid_atoms.len(), reference.grid_atoms.len());
+        for (idx, (a, b)) in model
+            .grid_atoms
+            .iter()
+            .zip(&reference.grid_atoms)
+            .enumerate()
+        {
+            assert_eq!(a.bonds, b.bonds, "grid_atom {idx} bonds mismatch");
+        }
+        for (idx, (a, b)) in model.atoms.iter().zip(&reference.atoms).enumerate() {
+            assert_eq!(a.bonds, b.bonds, "atom {idx} bonds mismatch");
+        }
+    }
+
+    #[test]
+    fn closure_clash_cg_mask_matches_reference_on_macrocycle_and_synthetic() {
+        use crate::parse_pdbqt::parse_ligand_pdbqt_from_file;
+
+        fn ref_bonded_1(model: &Model, i: usize) -> Vec<usize> {
+            let mut out = vec![i];
+            for b in &model.atoms[i].bonds {
+                if !b.connected_atom_index.in_grid && !out.contains(&b.connected_atom_index.i) {
+                    out.push(b.connected_atom_index.i);
+                }
+            }
+            out
+        }
+
+        fn ref_is_closure_clash(model: &Model, i: usize, j: usize) -> bool {
+            let t1 = model.atoms[i].base.atom_type.ad;
+            let t2 = model.atoms[j].base.atom_type.ad;
+            if matches_glue_pair(t1, t2) {
+                return false;
+            }
+            let ni = ref_bonded_1(model, i);
+            let nj = ref_bonded_1(model, j);
+            let mut i_has = [false; 4];
+            for idx in ni {
+                match model.atoms[idx].base.atom_type.ad {
+                    AD_TYPE_CG0 => i_has[0] = true,
+                    AD_TYPE_CG1 => i_has[1] = true,
+                    AD_TYPE_CG2 => i_has[2] = true,
+                    AD_TYPE_CG3 => i_has[3] = true,
+                    _ => {}
+                }
+            }
+            nj.into_iter().any(|idx| {
+                matches!(
+                    (model.atoms[idx].base.atom_type.ad, i_has),
+                    (AD_TYPE_CG0, [true, _, _, _])
+                        | (AD_TYPE_CG1, [_, true, _, _])
+                        | (AD_TYPE_CG2, [_, _, true, _])
+                        | (AD_TYPE_CG3, [_, _, _, true])
+                )
+            })
+        }
+
+        let macro_lig = parse_ligand_pdbqt_from_file(
+            &example_fixture("docking_with_macrocycles/solution/BACE_1_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        let masks = macro_lig.compute_cg_masks();
+        let mut saw_clash = false;
+        let mut saw_glue = false;
+        for i in 0..macro_lig.atoms.len() {
+            for j in (i + 1)..macro_lig.atoms.len() {
+                let ad_i = macro_lig.atoms[i].base.atom_type.ad;
+                let ad_j = macro_lig.atoms[j].base.atom_type.ad;
+                let fast_mask = (masks[i] & masks[j]) != 0 && !matches_glue_pair(ad_i, ad_j);
+                let fast_fn = macro_lig.is_closure_clash(i, j);
+                let expected = ref_is_closure_clash(&macro_lig, i, j);
+                assert_eq!(fast_mask, expected, "mask mismatch for ({i}, {j})");
+                assert_eq!(fast_fn, expected, "fn mismatch for ({i}, {j})");
+                if expected {
+                    saw_clash = true;
+                }
+                if matches_glue_pair(ad_i, ad_j) {
+                    saw_glue = true;
+                }
+            }
+        }
+        assert!(saw_clash);
+        assert!(saw_glue);
+    }
+
+    #[test]
+    fn write_model_matches_per_line_reference_output() {
+        use crate::parse_pdbqt::parse_ligand_pdbqt_from_file;
+
+        let mut lig = parse_ligand_pdbqt_from_file(
+            &example_fixture("basic_docking/solution/1iep_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        for (i, c) in lig.coords.iter_mut().enumerate() {
+            *c = Vec3::new(1.25 * i as Fl - 10.0, 2.5 - 0.1 * i as Fl, 0.375 * i as Fl);
+        }
+        let remark = "REMARK VINA RESULT:   -12.345      0.000      0.000\n";
+        let fast = lig.write_model(1, remark);
+
+        let mut reference = format!("MODEL 1\n{remark}");
+        for line in &lig.ligands[0].context {
+            if let Some(index) = line.atom_index {
+                let mut s = line.text.clone();
+                s.replace_range(30..38, &format!("{:8.3}", lig.coords[index][0]));
+                s.replace_range(38..46, &format!("{:8.3}", lig.coords[index][1]));
+                s.replace_range(46..54, &format!("{:8.3}", lig.coords[index][2]));
+                reference.push_str(&s);
+            } else {
+                reference.push_str(&line.text);
+            }
+            reference.push('\n');
+        }
+        reference.push_str("ENDMDL\n");
+        assert_eq!(fast, reference);
     }
 }
