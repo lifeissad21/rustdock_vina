@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "rustdock-vina-benchmark"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "rustdock-vina-cli",
  "serde_json",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "rustdock-vina-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "dispatch2",
  "objc2",
@@ -107,11 +107,11 @@ dependencies = [
 
 [[package]]
 name = "rustdock-vina-core"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "rustdock-vina-split"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "serde"

@@ -80,7 +80,7 @@ fn run_case(
     let started = std::time::Instant::now();
     let verbosity: u32 = number(o, "verbosity", "1")?;
     let display = output::Output::new(verbosity);
-    display.heading("RustDock Vina · 0.1.0");
+    display.heading(&format!("RustDock Vina · {}", env!("CARGO_PKG_VERSION")));
     display.field(
         "Receptor",
         value(o, "receptor", value(o, "maps", "flexible residues")),
@@ -272,7 +272,10 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("Metal accelerates docking search; use --metal off for scoring, local optimization or randomization".into());
     }
     if flag(&o, "version") {
-        println!("RustDock Vina 0.1.0 (native Rust port)");
+        println!(
+            "RustDock Vina {} (native Rust port)",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
     if args.is_empty() || flag(&o, "help") || flag(&o, "help_advanced") {
