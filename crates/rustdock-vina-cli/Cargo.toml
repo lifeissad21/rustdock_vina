@@ -19,4 +19,41 @@ path = "src/server.rs"
 
 [features]
 default = ["metal"]
-metal = []
+metal = [
+    "dep:dispatch2",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-metal",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", optional = true, default-features = false, features = ["alloc", "objc2"] }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+objc2-metal = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBinaryArchive",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLPipeline",
+    "MTLResource",
+    "MTLTypes",
+    "dispatch2",
+] }
