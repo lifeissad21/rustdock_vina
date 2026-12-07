@@ -37,6 +37,7 @@ pub mod quaternion;
 pub mod random;
 mod random_tables;
 pub mod scoring_function;
+pub mod simd;
 pub mod szv_grid;
 pub mod tree;
 pub mod triangular_matrix_index;

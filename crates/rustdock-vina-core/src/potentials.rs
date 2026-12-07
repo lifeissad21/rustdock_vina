@@ -106,10 +106,14 @@ pub fn is_glued(xs_t1: usize, xs_t2: usize) -> bool {
     )
 }
 
-pub trait Potential {
+pub trait Potential: Send + Sync {
     fn eval_atoms(&self, a: &Atom, b: &Atom, r: Fl) -> Fl;
     fn eval_types(&self, t1: usize, t2: usize, r: Fl) -> Fl;
     fn cutoff(&self) -> Fl;
+    /// Whether `eval_atoms` reads atom partial charges (in addition to atom types).
+    fn uses_charge(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -269,6 +273,10 @@ pub struct Ad4Electrostatic {
 }
 
 impl Potential for Ad4Electrostatic {
+    fn uses_charge(&self) -> bool {
+        true
+    }
+
     fn eval_atoms(&self, a: &Atom, b: &Atom, r: Fl) -> Fl {
         if r >= self.cutoff {
             return 0.0;
@@ -324,6 +332,10 @@ impl Ad4Solvation {
 }
 
 impl Potential for Ad4Solvation {
+    fn uses_charge(&self) -> bool {
+        true
+    }
+
     fn eval_atoms(&self, a: &Atom, b: &Atom, r: Fl) -> Fl {
         if r >= self.cutoff {
             return 0.0;

@@ -72,42 +72,50 @@ impl ParallelMc {
         let seeds: Vec<_> = (0..self.num_tasks)
             .map(|_| random_int(0, 1_000_000, generator) as u64)
             .collect();
-        let mut task_outputs = vec![Vec::new(); self.num_tasks];
+        // Tasks are handed out dynamically (work sharing) so faster cores take
+        // more of them; each task's seed and output slot are fixed by its
+        // index, so results do not depend on scheduling.
+        let task_outputs: Vec<std::sync::Mutex<OutputContainer>> = (0..self.num_tasks)
+            .map(|_| std::sync::Mutex::new(Vec::new()))
+            .collect();
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
         let workers = self.num_threads.min(self.num_tasks);
-        let chunk_size = self.num_tasks.div_ceil(workers);
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            for (chunk, outputs) in task_outputs.chunks_mut(chunk_size).enumerate() {
+            for _ in 0..workers {
                 let sender = sender.clone();
-                let seeds = &seeds;
-                scope.spawn(move || {
-                    for (offset, out) in outputs.iter_mut().enumerate() {
-                        let seed = seeds[chunk * chunk_size + offset];
-                        let mut task_model = model.clone();
-                        let mut rng = Rng64::new(seed);
-                        let mut steps = 0u64;
-                        let mut tick = || {
-                            steps += 1;
-                            if steps % 100 == 0 {
-                                let _ = sender.send(100);
-                            }
-                        };
-                        self.mc.run(
-                            &mut task_model,
-                            out,
-                            corner1,
-                            corner2,
-                            if self.display_progress {
-                                Some(&mut tick)
-                            } else {
-                                None
-                            },
-                            &mut rng,
-                        );
-                        if self.display_progress && steps % 100 != 0 {
-                            let _ = sender.send(steps % 100);
-                        }
+                let (seeds, task_outputs, next_task) = (&seeds, &task_outputs, &next_task);
+                scope.spawn(move || loop {
+                    let task = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if task >= seeds.len() {
+                        break;
                     }
+                    let mut out = Vec::new();
+                    let mut task_model = model.clone();
+                    let mut rng = Rng64::new(seeds[task]);
+                    let mut steps = 0u64;
+                    let mut tick = || {
+                        steps += 1;
+                        if steps % 100 == 0 {
+                            let _ = sender.send(100);
+                        }
+                    };
+                    self.mc.run(
+                        &mut task_model,
+                        &mut out,
+                        corner1,
+                        corner2,
+                        if self.display_progress {
+                            Some(&mut tick)
+                        } else {
+                            None
+                        },
+                        &mut rng,
+                    );
+                    if self.display_progress && steps % 100 != 0 {
+                        let _ = sender.send(steps % 100);
+                    }
+                    *task_outputs[task].lock().expect("task output") = out;
                 });
             }
             drop(sender);
@@ -115,6 +123,10 @@ impl ParallelMc {
                 progress.advance(steps);
             }
         });
+        let task_outputs: Vec<OutputContainer> = task_outputs
+            .into_iter()
+            .map(|out| out.into_inner().expect("task output"))
+            .collect();
 
         merge_many_output_containers(&task_outputs, out, self.mc.min_rmsd, self.mc.num_saved_mins);
     }

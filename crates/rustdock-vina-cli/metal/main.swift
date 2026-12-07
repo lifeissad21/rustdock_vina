@@ -81,6 +81,10 @@ func milliseconds(_ duration: Duration) -> Double {
     return Double(c.seconds) * 1000 + Double(c.attoseconds) / 1e15
 }
 func run() throws {
+    let processStart = ContinuousClock.now
+    var phases: [String: Double] = [:]
+    var phaseStart = processStart
+    func mark(_ name: String) { let now = ContinuousClock.now; phases[name] = milliseconds(phaseStart.duration(to: now)); phaseStart = now }
     guard CommandLine.arguments.count == 2 else { fail("Expected a Rust-generated input directory") }
     let directory = URL(fileURLWithPath: CommandLine.arguments[1])
     let input = try JSONDecoder().decode(Input.self, from: Data(contentsOf: directory.appendingPathComponent("input.json")))
@@ -91,6 +95,7 @@ func run() throws {
           input.pairs.allSatisfy({ $0.count == 4 && Int($0[0]) < input.atoms.count && Int($0[1]) < input.atoms.count }), input.lanes > 0, input.lanes <= 65536, input.steps > 0, input.localSteps > 0
     else { fail("Invalid Metal input dimensions or topology") }
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { fail("No Metal compute device is available") }
+    mark("setup_ms")
     let mapData = try Data(contentsOf: directory.appendingPathComponent("maps.bin"), options: .mappedIfSafe)
     let mapStride = Int(input.dims[0]) * Int(input.dims[1]) * Int(input.dims[2]) * MemoryLayout<Float>.stride
     guard mapData.count > 0, mapData.count % mapStride == 0 else { fail("Invalid binary map size") }
@@ -99,6 +104,14 @@ func run() throws {
     let shader = try String(contentsOf: directory.appendingPathComponent("grid_score.metal"), encoding: .utf8)
     let options = MTLCompileOptions()
     options.fastMathEnabled = false
+    // Size per-thread arrays for this ligand instead of the 64-atom/8-torsion
+    // maxima. Atom capacity is rounded up to a multiple of 8 so that few
+    // distinct variants exist and the system shader cache is reused across ligands.
+    options.preprocessorMacros = [
+        "RD_MAX_ATOMS": NSNumber(value: (input.atoms.count + 7) / 8 * 8),
+        "RD_MAX_TORSIONS": NSNumber(value: max(input.torsions.count, 1)),
+    ]
+    mark("load_ms")
     let library = try device.makeLibrary(source: shader, options: options)
     func pipeline(_ name: String) throws -> MTLComputePipelineState {
         guard let function = library.makeFunction(name: name) else { fail("Missing Metal kernel \(name)") }
@@ -125,6 +138,8 @@ func run() throws {
     let calibrationAtoms = buffer(atoms.map { PackedFloat4(x: 0, y: 0, z: 0, w: $0.w) })
     let calibration = empty(1)
     let scorePipeline = try pipeline("scorePoses")
+    let docking = try pipeline("flexibleDock")
+    mark("compile_ms")
     guard let check = queue.makeCommandBuffer(), let encoder = check.makeComputeCommandEncoder() else { fail("Cannot create Metal calibration command") }
     encoder.setComputePipelineState(scorePipeline)
     encoder.setBuffer(maps, offset: 0, index: 0); encoder.setBuffer(calibrationAtoms, offset: 0, index: 1)
@@ -144,7 +159,7 @@ func run() throws {
     grid.poseCount = UInt32(lanes); grid.curlV = 10
     let span = (0..<3).map { Float(input.dims[$0] - 1) * input.spacing }
     var search = SearchParams(lanes: UInt32(lanes), steps: UInt32(steps), seed: input.seed, localSteps: input.localSteps, torsionCount: UInt32(input.torsions.count), pairCount: UInt32(input.pairs.count), centerX: input.origin[0] + span[0]/2, centerY: input.origin[1] + span[1]/2, centerZ: input.origin[2] + span[2]/2, spanX: span[0], spanY: span[1], spanZ: span[2], translationMutation: 2, rotationMutation: input.gyrationRadius > 1e-6 ? 2/input.gyrationRadius : 0, temperature: 1.2, gradientStep: 0.3)
-    let docking = try pipeline("flexibleDock")
+    mark("calibration_ms")
     guard let command = queue.makeCommandBuffer(), let compute = command.makeComputeCommandEncoder() else { fail("Cannot create Metal docking command") }
     compute.setComputePipelineState(docking)
     for (i, b) in [maps, atomBuffer, poses, orientations].enumerated() { compute.setBuffer(b, offset: 0, index: i) }
@@ -167,7 +182,9 @@ func run() throws {
         values.withUnsafeMutableBytes { results.append(contentsOf: $0) }
     }
     try results.write(to: directory.appendingPathComponent("candidates.bin"), options: .atomic)
-    let report: [String: Any] = ["device": device.name, "lanes": lanes, "steps": steps, "local_steps": input.localSteps, "search_ms": elapsed, "grid_error": gridError]
+    mark("search_and_write_ms")
+    var report: [String: Any] = ["device": device.name, "lanes": lanes, "steps": steps, "local_steps": input.localSteps, "search_ms": elapsed, "grid_error": gridError]
+    for (name, value) in phases { report[name] = value }
     print(String(data: try JSONSerialization.data(withJSONObject: report, options: .sortedKeys), encoding: .utf8)!)
 }
 do { try run() } catch { fail("Metal backend failed: \(error)") }

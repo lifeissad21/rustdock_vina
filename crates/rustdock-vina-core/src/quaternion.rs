@@ -68,7 +68,7 @@ pub fn quaternion_is_normalized(q: Quaternion) -> bool {
 }
 
 pub fn angle_axis_to_quaternion(axis: Vec3, angle: f64) -> Quaternion {
-    assert!(eq_fl(axis.norm(), 1.0));
+    debug_assert!(eq_fl(axis.norm(), 1.0));
     let angle = normalized_angle(angle);
     let c = (angle / 2.0).cos();
     let s = (angle / 2.0).sin();
@@ -85,7 +85,7 @@ pub fn rotation_to_quaternion(rotation: Vec3) -> Quaternion {
 }
 
 pub fn quaternion_to_angle(q: Quaternion) -> Vec3 {
-    assert!(quaternion_is_normalized(q));
+    debug_assert!(quaternion_is_normalized(q));
     let c = q.r;
     if c > -1.0 && c < 1.0 {
         let mut angle = 2.0 * c.acos();
@@ -105,7 +105,7 @@ pub fn quaternion_to_angle(q: Quaternion) -> Vec3 {
 }
 
 pub fn quaternion_to_r3(q: Quaternion) -> Mat3 {
-    assert!(quaternion_is_normalized(q));
+    debug_assert!(quaternion_is_normalized(q));
 
     let a = q.r;
     let b = q.i;
@@ -123,7 +123,7 @@ pub fn quaternion_to_r3(q: Quaternion) -> Mat3 {
     let cd = c * d;
     let dd = d * d;
 
-    assert!(eq_fl(aa + bb + cc + dd, 1.0));
+    debug_assert!(eq_fl(aa + bb + cc + dd, 1.0));
 
     Mat3::new(
         aa + bb - cc - dd,
@@ -153,14 +153,14 @@ pub fn random_orientation(generator: &mut Rng64) -> Quaternion {
 }
 
 pub fn quaternion_increment(q: &mut Quaternion, rotation: Vec3) {
-    assert!(quaternion_is_normalized(*q));
+    debug_assert!(quaternion_is_normalized(*q));
     *q = rotation_to_quaternion(rotation) * *q;
     q.normalize_approx(1e-6);
 }
 
 pub fn quaternion_difference(b: Quaternion, a: Quaternion) -> Vec3 {
-    assert!(quaternion_is_normalized(a));
-    assert!(quaternion_is_normalized(b));
+    debug_assert!(quaternion_is_normalized(a));
+    debug_assert!(quaternion_is_normalized(b));
     quaternion_to_angle(b * a.conjugate())
 }
 

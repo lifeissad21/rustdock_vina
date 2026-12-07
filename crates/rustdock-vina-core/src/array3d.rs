@@ -85,6 +85,16 @@ impl<T> Array3d<T> {
         i + self.i * (j + self.j * k)
     }
 
+    /// Raw storage, X fastest: element (i, j, k) is at `i + dim0 * (j + dim1 * k)`.
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    /// Mutable raw storage; same layout as `as_slice`.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     pub fn get(&self, i: usize, j: usize, k: usize) -> &T {
         &self.data[self.index(i, j, k)]
     }

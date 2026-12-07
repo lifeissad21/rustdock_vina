@@ -3,6 +3,18 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Per-thread array sizes. The host passes the ligand's real atom and torsion
+// counts as preprocessor macros so private arrays are no larger than needed
+// (smaller per-thread footprint, fewer spills, higher occupancy). The
+// defaults are the supported maxima.
+#ifndef RD_MAX_ATOMS
+#define RD_MAX_ATOMS 64
+#endif
+#ifndef RD_MAX_TORSIONS
+#define RD_MAX_TORSIONS 8
+#endif
+#define RD_MAX_DOF (6 + RD_MAX_TORSIONS)
+
 struct GridParams {
     uint dimX;
     uint dimY;
@@ -291,10 +303,8 @@ inline bool torsionContains(const TorsionData torsion, uint atom) {
     return atom < 32 ? (torsion.maskLow & (1u << atom)) != 0 : (torsion.maskHigh & (1u << (atom - 32))) != 0;
 }
 
-inline float3 rotateAroundAxis(float3 point, float3 axisPoint, float3 axis, float angle) {
+inline float3 rotateAroundAxis(float3 point, float3 axisPoint, float3 axis, float c, float s) {
     const float3 relative = point - axisPoint;
-    const float c = cos(angle);
-    const float s = sin(angle);
     return axisPoint + relative * c + cross(axis, relative) * s + axis * dot(axis, relative) * (1.0f - c);
 }
 
@@ -311,9 +321,12 @@ inline void buildFlexibleCoordinates(
         const TorsionData torsion = torsions[torsionIndex];
         const float3 axisPoint = coordinates[torsion.parent].xyz;
         const float3 axis = normalize(coordinates[torsion.child].xyz - axisPoint);
+        // One sin/cos per torsion rather than per rotated atom.
+        const float c = cos(angles[torsionIndex]);
+        const float s = sin(angles[torsionIndex]);
         for (uint atom = 0; atom < atomCount; ++atom) {
             if (torsionContains(torsion, atom)) {
-                coordinates[atom].xyz = rotateAroundAxis(coordinates[atom].xyz, axisPoint, axis, angles[torsionIndex]);
+                coordinates[atom].xyz = rotateAroundAxis(coordinates[atom].xyz, axisPoint, axis, c, s);
             }
         }
     }
@@ -348,8 +361,11 @@ inline float intramolecularEnergy(thread const packed_float4* coordinates, devic
         const float distance = length(coordinates[pair.a].xyz - coordinates[pair.b].xyz);
         if (distance >= 8.0f) continue;
         const float d = distance - xsRadius(pair.typeA) - xsRadius(pair.typeB);
-        const float gauss1 = exp(-pow(d / 0.5f, 2.0f));
-        const float gauss2 = exp(-pow((d - 3.0f) / 2.0f, 2.0f));
+        // exp(-(d/0.5)^2) and exp(-((d-3)/2)^2); squaring by multiplication
+        // avoids pow's log/exp sequence (division by 0.5 and 2 is exact).
+        const float g1 = d * 2.0f, g2 = (d - 3.0f) * 0.5f;
+        const float gauss1 = exp(-(g1 * g1));
+        const float gauss2 = exp(-(g2 * g2));
         const float repulsion = d < 0.0f ? d * d : 0.0f;
         const float hydrophobic = xsHydrophobic(pair.typeA) && xsHydrophobic(pair.typeB) ? slopeStep(1.5f, 0.5f, d) : 0.0f;
         const float hydrogen = xsHydrogenBond(pair.typeA, pair.typeB) ? slopeStep(0.0f, -0.7f, d) : 0.0f;
@@ -380,8 +396,11 @@ inline float intramolecularEnergyGradient(
         const float distance = length(delta);
         if (distance >= 8.0f || distance < 1e-6f) continue;
         const float d = distance - xsRadius(pair.typeA) - xsRadius(pair.typeB);
-        const float gauss1 = exp(-pow(d / 0.5f, 2.0f));
-        const float gauss2 = exp(-pow((d - 3.0f) / 2.0f, 2.0f));
+        // exp(-(d/0.5)^2) and exp(-((d-3)/2)^2); squaring by multiplication
+        // avoids pow's log/exp sequence (division by 0.5 and 2 is exact).
+        const float g1 = d * 2.0f, g2 = (d - 3.0f) * 0.5f;
+        const float gauss1 = exp(-(g1 * g1));
+        const float gauss2 = exp(-(g2 * g2));
         const bool hydroPair = xsHydrophobic(pair.typeA) && xsHydrophobic(pair.typeB);
         const bool hydrogenPair = xsHydrogenBond(pair.typeA, pair.typeB);
         const float repulsion = d < 0.0f ? d * d : 0.0f;
@@ -459,7 +478,7 @@ inline void flexibleDofGradient(
     constant SearchParams& search,
     thread float* dofGradient
 ) {
-    float3 atomGradient[64];
+    float3 atomGradient[RD_MAX_ATOMS];
     for (uint atom = 0; atom < params.atomCount; ++atom) {
         atomGradient[atom] = 0.0f;
     }
@@ -554,11 +573,11 @@ inline float bfgsRefine(
     thread float* angles
 ) {
     const uint n = 6 + search.torsionCount;
-    float inverseHessian[105];
-    float gradient[14], nextGradient[14], direction[14], stepVector[14], y[14], hy[14];
+    float inverseHessian[RD_MAX_DOF * (RD_MAX_DOF + 1) / 2];
+    float gradient[RD_MAX_DOF], nextGradient[RD_MAX_DOF], direction[RD_MAX_DOF], stepVector[RD_MAX_DOF], y[RD_MAX_DOF], hy[RD_MAX_DOF];
     for (uint row = 0; row < n; ++row) for (uint column = 0; column <= row; ++column)
         inverseHessian[symmetricIndex(row, column)] = row == column ? 1.0f : 0.0f;
-    packed_float4 coordinates[64];
+    packed_float4 coordinates[RD_MAX_ATOMS];
     const float3 originalPosition = position;
     const float4 originalOrientation = orientation;
     float originalAngles[8]; for (uint i = 0; i < 8; ++i) originalAngles[i] = angles[i];
@@ -642,12 +661,12 @@ kernel void flexibleDock(
     device packed_float4* resultAngles [[buffer(8)]],
     uint lane [[thread_position_in_grid]]
 ) {
-    if (lane >= search.lanes || grid.atomCount > 64 || search.torsionCount > 8) return;
+    if (lane >= search.lanes || grid.atomCount > RD_MAX_ATOMS || search.torsionCount > RD_MAX_TORSIONS) return;
     uint rng = search.seed ^ (lane * 747796405u + 2891336453u);
     float3 position=float3(search.centerX,search.centerY,search.centerZ)+(float3(randomUnit(rng),randomUnit(rng),randomUnit(rng))-0.5f)*float3(search.spanX,search.spanY,search.spanZ);
     float4 orientation=normalize(float4(randomNormal(rng),randomNormal(rng),randomNormal(rng),randomNormal(rng)));
     float angles[8]; for(uint i=0;i<8;++i)angles[i]=i<search.torsionCount ? (randomUnit(rng)*2.0f-1.0f)*M_PI_F : 0.0f;
-    packed_float4 coordinates[64];
+    packed_float4 coordinates[RD_MAX_ATOMS];
     buildFlexibleCoordinates(atoms,torsions,angles,grid.atomCount,search.torsionCount,coordinates);
     float3 gradient;
     float energy=scoreFlexiblePose(maps,coordinates,pairs,position,orientation,grid,search,gradient);

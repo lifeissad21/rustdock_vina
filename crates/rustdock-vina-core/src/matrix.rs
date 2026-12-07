@@ -107,6 +107,15 @@ impl<T: Clone> TriangularMatrix<T> {
 }
 
 impl<T> TriangularMatrix<T> {
+    /// Packed storage: (i, j), i <= j, at `i + j * (j + 1) / 2`.
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     pub fn index(&self, i: usize, j: usize) -> usize {
         triangular_matrix_index(self.dim, i, j)
     }

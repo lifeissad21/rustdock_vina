@@ -387,6 +387,43 @@ impl Model {
         e
     }
 
+    #[doc(hidden)]
+    pub fn bench_pair_terms(&mut self, p: &PrecalculateByAtom, v: Vec3) -> Fl {
+        let mut e = 0.0;
+        for ligand in &self.ligands {
+            e += eval_interacting_pairs_deriv(
+                p,
+                v[0],
+                &ligand.pairs,
+                &self.coords,
+                &mut self.minus_forces,
+                false,
+            );
+        }
+        e += eval_interacting_pairs_deriv(
+            p,
+            v[2],
+            &self.inter_pairs,
+            &self.coords,
+            &mut self.minus_forces,
+            false,
+        );
+        e += eval_interacting_pairs_deriv(
+            p,
+            v[2],
+            &self.other_pairs,
+            &self.coords,
+            &mut self.minus_forces,
+            false,
+        );
+        e
+    }
+
+    #[doc(hidden)]
+    pub fn bench_write_derivatives(&self, g: &mut Change) {
+        self.write_derivatives(g);
+    }
+
     pub fn eval_intramolecular<G>(&mut self, p: &PrecalculateByAtom, ig: &G, v: Vec3) -> Fl
     where
         G: IGrid<Model>,
@@ -1151,25 +1188,173 @@ pub struct SearchModel<'a, G> {
     pub model: Model,
     pub precalculate: &'a PrecalculateByAtom,
     pub grid: &'a G,
+    plan: std::sync::Arc<PairPlan>,
 }
+
+impl<'a, G> SearchModel<'a, G> {
+    pub fn new(model: Model, precalculate: &'a PrecalculateByAtom, grid: &'a G) -> Self {
+        let plan = std::sync::Arc::new(PairPlan::new(&model, precalculate));
+        Self {
+            model,
+            precalculate,
+            grid,
+            plan,
+        }
+    }
+}
+
 impl<G> Clone for SearchModel<'_, G> {
     fn clone(&self) -> Self {
         Self {
             model: self.model.clone(),
             precalculate: self.precalculate,
             grid: self.grid,
+            plan: self.plan.clone(),
         }
     }
 }
+
 impl<G: IGrid<Model>> QuasiNewtonModel for SearchModel<'_, G> {
     fn set_conf(&mut self, conf: &Conf) {
         self.model.set(conf);
     }
     fn eval_deriv(&mut self, v: Vec3, gradient: &mut Change) -> Fl {
-        self.model
-            .eval_deriv_with_grid(self.precalculate, self.grid, v, gradient)
+        // Same terms, in the same order, as `Model::eval_deriv_with_grid`.
+        let model = &mut self.model;
+        let mut e = self.grid.eval_deriv(model, v[1]);
+        for set in &self.plan.sets {
+            e += set.eval_deriv(
+                self.precalculate,
+                v[set.v_index],
+                &model.coords,
+                &mut model.minus_forces,
+            );
+        }
+        model.write_derivatives(gradient);
+        e
     }
 }
+
+/// One interacting-pair list prepared for the search inner loop.
+#[derive(Debug, Clone, Copy)]
+struct CompiledPair {
+    a: u32,
+    b: u32,
+    /// Start of this pair's table in `PrecalculateByAtom`'s flat storage.
+    table: u32,
+}
+
+#[derive(Debug)]
+struct CompiledPairSet {
+    pairs: Vec<CompiledPair>,
+    /// Which component of the curl vector `v` applies (0 = intra-ligand, 2 = others).
+    v_index: usize,
+    with_max_cutoff: bool,
+    /// Every atom index in `pairs` is below this bound.
+    atom_bound: usize,
+}
+
+/// The model's interacting pairs, in evaluation order, with table offsets
+/// resolved once instead of on every energy evaluation.
+#[derive(Debug)]
+struct PairPlan {
+    sets: Vec<CompiledPairSet>,
+}
+
+impl PairPlan {
+    fn new(model: &Model, p: &PrecalculateByAtom) -> Self {
+        let compile = |pairs: &[InteractingPair], v_index: usize, with_max_cutoff: bool| {
+            let compiled: Vec<_> = pairs
+                .iter()
+                .map(|pair| {
+                    assert!(pair.a < pair.b && pair.b < model.coords.len());
+                    CompiledPair {
+                        a: u32::try_from(pair.a).expect("atom index fits u32"),
+                        b: u32::try_from(pair.b).expect("atom index fits u32"),
+                        table: p.table_offset(pair.a, pair.b),
+                    }
+                })
+                .collect();
+            CompiledPairSet {
+                atom_bound: pairs.iter().map(|pair| pair.b + 1).max().unwrap_or(0),
+                pairs: compiled,
+                v_index,
+                with_max_cutoff,
+            }
+        };
+        let mut sets = Vec::new();
+        for ligand in &model.ligands {
+            sets.push(compile(&ligand.pairs, 0, false));
+        }
+        sets.push(compile(&model.inter_pairs, 2, false));
+        sets.push(compile(&model.other_pairs, 2, false));
+        sets.push(compile(&model.glue_pairs, 2, true));
+        sets.retain(|set| !set.pairs.is_empty());
+        Self { sets }
+    }
+}
+
+impl CompiledPairSet {
+    /// Bit-identical to `eval_interacting_pairs_deriv` over the same pairs.
+    #[inline]
+    fn eval_deriv(
+        &self,
+        p: &PrecalculateByAtom,
+        v: Fl,
+        coords: &[Vec3],
+        forces: &mut [Vec3],
+    ) -> Fl {
+        let cutoff_sqr = if self.with_max_cutoff {
+            p.max_cutoff_sqr()
+        } else {
+            p.cutoff_sqr()
+        };
+        assert!(cutoff_sqr <= p.max_cutoff_sqr());
+        assert!(self.atom_bound <= coords.len() && self.atom_bound <= forces.len());
+        let (smooth, factor) = (p.smooth_tables(), p.factor());
+        let mut e = 0.0;
+        let mut current_a = usize::MAX;
+        let mut force_a = ZERO_VEC;
+        for pair in &self.pairs {
+            let (a, b) = (pair.a as usize, pair.b as usize);
+            if a != current_a {
+                if current_a != usize::MAX {
+                    // SAFETY: every index in `pairs` is < atom_bound <= forces.len().
+                    unsafe { *forces.get_unchecked_mut(current_a) = force_a };
+                }
+                current_a = a;
+                force_a = unsafe { *forces.get_unchecked(a) };
+            }
+            // SAFETY: a, b < atom_bound <= coords.len() (checked above).
+            let r = unsafe { *coords.get_unchecked(b) - *coords.get_unchecked(a) };
+            let r2 = r.norm_sqr();
+            if r2 < cutoff_sqr {
+                let r2_factored = factor * r2;
+                let i1 = r2_factored as usize;
+                let rem = r2_factored - i1 as Fl;
+                let base = pair.table as usize + i1;
+                // SAFETY: r2 < cutoff_sqr <= max_cutoff_sqr, so i1 + 1 < n, the
+                // per-table length, and `table` addresses a whole table.
+                let (p1, p2) =
+                    unsafe { (*smooth.get_unchecked(base), *smooth.get_unchecked(base + 1)) };
+                let pair_e = p1.0 + rem * (p2.0 - p1.0);
+                let dor = p1.1 + rem * (p2.1 - p1.1);
+                let mut pair_e = pair_e;
+                let mut force = dor * r;
+                curl_with_derivative(&mut pair_e, &mut force, v);
+                e += pair_e;
+                force_a -= force;
+                // SAFETY: b < atom_bound <= forces.len(); b != current_a since a < b.
+                unsafe { *forces.get_unchecked_mut(b) += force };
+            }
+        }
+        if current_a != usize::MAX {
+            forces[current_a] = force_a;
+        }
+        e
+    }
+}
+
 impl<G> GyrationRadiusModel for SearchModel<'_, G> {
     fn gyration_radius(&self, index: usize) -> Fl {
         self.model.gyration_radius(index)

@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use crate::array3d::Array3d;
 use crate::atom::Atom;
 use crate::atom_constants::*;
 use crate::atom_type::{num_atom_types, AtomTyping};
@@ -295,11 +296,22 @@ impl Cache {
         Ok(())
     }
 
-    pub fn populate<M: CacheModel>(
+    pub fn populate<M: CacheModel + Sync>(
         &mut self,
         model: &M,
         precalculate: &Precalculate,
         atom_types_needed: &[usize],
+    ) {
+        self.populate_with_threads(model, precalculate, atom_types_needed, 1);
+    }
+
+    /// `populate` using up to `threads` worker threads; results do not depend on it.
+    pub fn populate_with_threads<M: CacheModel + Sync>(
+        &mut self,
+        model: &M,
+        precalculate: &Precalculate,
+        atom_types_needed: &[usize],
+        threads: usize,
     ) {
         let mut needed = Vec::new();
         let mut got_c_h = false;
@@ -338,32 +350,79 @@ impl Cache {
             self.grids[needed[0]].data.dim2(),
         );
 
-        let mut affinities = vec![0.0; needed.len()];
-        // X is contiguous in Array3d; reuse scratch storage across grid points.
-        for z in 0..dimensions.2 {
-            for y in 0..dimensions.1 {
-                for x in 0..dimensions.0 {
-                    affinities.fill(0.0);
-                    let probe_coords = self.grids[needed[0]].index_to_argument(x, y, z);
-                    for i in ig.possibilities(probe_coords) {
-                        let atom = &model.grid_atoms()[*i];
-                        let t1 = atom.base.atom_type.xs;
-                        if t1 >= nat {
-                            continue;
-                        }
-                        let r2 = crate::common::vec_distance_sqr(atom.coords, probe_coords);
-                        if r2 <= precalculate.cutoff_sqr() {
-                            for (j, t2) in needed.iter().enumerate() {
-                                let type_pair_index = crate::triangular_matrix_index::triangular_matrix_index_permissive(nat, t1, *t2);
-                                affinities[j] += precalculate.eval_fast(type_pair_index, r2);
+        // Each grid point is independent, so z-planes are filled in parallel.
+        // Every point keeps the original receptor-atom summation order, so the
+        // maps are bit-identical for any thread count.
+        let plane = dimensions.0 * dimensions.1;
+        let mut storage: Vec<Array3d<Fl>> = needed
+            .iter()
+            .map(|t| std::mem::take(&mut self.grids[*t].data))
+            .collect();
+        {
+            let geometry = &self.grids[needed[0]];
+            let grid_atoms = model.grid_atoms();
+            let cutoff_sqr = precalculate.cutoff_sqr();
+            let mut plane_iters: Vec<_> = storage
+                .iter_mut()
+                .map(|data| data.as_mut_slice().chunks_mut(plane))
+                .collect();
+            let jobs: Vec<(usize, Vec<&mut [Fl]>)> = (0..dimensions.2)
+                .map(|z| {
+                    let planes = plane_iters
+                        .iter_mut()
+                        .map(|it| it.next().expect("one plane per z"))
+                        .collect();
+                    (z, planes)
+                })
+                .collect();
+            let jobs = std::sync::Mutex::new(jobs.into_iter());
+            let fill = || {
+                let mut affinities = vec![0.0; needed.len()];
+                loop {
+                    let job = jobs.lock().expect("map job queue").next();
+                    let Some((z, mut planes)) = job else {
+                        break;
+                    };
+                    for y in 0..dimensions.1 {
+                        for x in 0..dimensions.0 {
+                            affinities.fill(0.0);
+                            let probe_coords = geometry.index_to_argument(x, y, z);
+                            for i in ig.possibilities(probe_coords) {
+                                let atom = &grid_atoms[*i];
+                                let t1 = atom.base.atom_type.xs;
+                                if t1 >= nat {
+                                    continue;
+                                }
+                                let r2 = crate::common::vec_distance_sqr(atom.coords, probe_coords);
+                                if r2 <= cutoff_sqr {
+                                    for (j, t2) in needed.iter().enumerate() {
+                                        let type_pair_index = crate::triangular_matrix_index::triangular_matrix_index_permissive(nat, t1, *t2);
+                                        affinities[j] +=
+                                            precalculate.eval_fast(type_pair_index, r2);
+                                    }
+                                }
+                            }
+                            let offset = x + dimensions.0 * y;
+                            for (j, out) in planes.iter_mut().enumerate() {
+                                out[offset] = affinities[j];
                             }
                         }
                     }
-                    for (j, t) in needed.iter().enumerate() {
-                        *self.grids[*t].data.get_mut(x, y, z) = affinities[j];
-                    }
                 }
+            };
+            let threads = threads.clamp(1, dimensions.2.max(1));
+            if threads == 1 {
+                fill();
+            } else {
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(&fill);
+                    }
+                });
             }
+        }
+        for (t, data) in needed.iter().zip(storage) {
+            self.grids[*t].data = data;
         }
     }
 }

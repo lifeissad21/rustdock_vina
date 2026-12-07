@@ -124,6 +124,7 @@ mod native {
         verbosity: u32,
         settings: SearchSettings,
     ) -> Result<(), String> {
+        let prep_start = std::time::Instant::now();
         let directory = std::env::temp_dir().join(format!(
             "rustdock-metal-{}-{}",
             std::process::id(),
@@ -283,6 +284,7 @@ mod native {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
+        let helper_start = std::time::Instant::now();
         let output = Command::new(&helper)
             .arg(&temp.0)
             .output()
@@ -295,6 +297,31 @@ mod native {
         }
         let report: serde_json::Value =
             serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        if std::env::var_os("RUSTDOCK_TIMING").is_some() {
+            eprintln!(
+                "[timing] metal host prep     {:>9.3} ms",
+                (helper_start - prep_start).as_secs_f64() * 1e3
+            );
+            eprintln!(
+                "[timing] metal helper total  {:>9.3} ms",
+                helper_start.elapsed().as_secs_f64() * 1e3
+            );
+            for key in [
+                "setup_ms",
+                "load_ms",
+                "compile_ms",
+                "calibration_ms",
+                "search_and_write_ms",
+            ] {
+                if let Some(ms) = report[key].as_f64() {
+                    eprintln!(
+                        "[timing]   helper {:<16} {:>9.3} ms",
+                        key.trim_end_matches("_ms"),
+                        ms
+                    );
+                }
+            }
+        }
         let bytes = fs::read(temp.0.join("candidates.bin")).map_err(|e| e.to_string())?;
         if bytes.is_empty() || bytes.len() % 64 != 0 {
             return Err("Invalid Metal candidate buffer".into());

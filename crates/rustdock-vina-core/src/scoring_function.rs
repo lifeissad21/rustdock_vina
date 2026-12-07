@@ -187,6 +187,13 @@ impl ScoringFunction {
         self.cutoff
     }
 
+    /// Whether any pair potential depends on atom partial charges.
+    pub fn uses_charge(&self) -> bool {
+        self.potentials
+            .iter()
+            .any(|potential| potential.uses_charge())
+    }
+
     pub fn max_cutoff(&self) -> Fl {
         self.max_cutoff
     }

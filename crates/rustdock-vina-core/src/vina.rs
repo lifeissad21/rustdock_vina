@@ -196,6 +196,7 @@ impl Vina {
         self.set_ligands_from_strings(&texts)
     }
     fn recalculate(&mut self) {
+        let _t = PhaseTimer::new("pair tables");
         self.precalculate = if self.model.num_ligands() > 0 {
             Some(PrecalculateByAtom::new(&self.sf, &self.model, MAX_FL, 32.0))
         } else {
@@ -244,14 +245,20 @@ impl Vina {
                 "Grid exceeds 100 million points; increase spacing or reduce box size".into(),
             );
         }
-        let p = Precalculate::new(&self.sf, MAX_FL, 32.0);
+        let _t = PhaseTimer::new("affinity maps");
+        let t_p = PhaseTimer::new("  type tables");
+        let p = Precalculate::new_with_threads(&self.sf, MAX_FL, 32.0, self.cpu);
+        drop(t_p);
         let mut grid = Cache::with_dims(dims, 1e6);
         let types = if self.model.num_ligands() > 0 {
             self.model.get_movable_atom_types(self.sf.atom_typing())
         } else {
             self.sf.atom_types()
         };
-        grid.populate(&self.model, &p, &types);
+        let t_pop = PhaseTimer::new("  populate");
+        grid.populate_with_threads(&self.model, &p, &types, self.cpu);
+        drop(t_pop);
+        let _t_nc = PhaseTimer::new("  refine setup");
         self.explicit = if self.no_refine {
             None
         } else {
@@ -278,7 +285,7 @@ impl Vina {
             Some(NonCache::new(
                 &self.model,
                 grid.dims(),
-                Precalculate::new(&self.sf, MAX_FL, 32.0),
+                Precalculate::new_with_threads(&self.sf, MAX_FL, 32.0, self.cpu),
                 1e6,
             ))
         } else {
@@ -464,13 +471,10 @@ impl Vina {
         };
         let grid = self.grid.as_ref().unwrap();
         let p = self.precalculate.as_ref().unwrap();
-        let model = SearchModel {
-            model: self.model.clone(),
-            precalculate: p,
-            grid,
-        };
+        let model = SearchModel::new(self.model.clone(), p, grid);
         let (a, b) = grid.corners();
         let mut poses = vec![];
+        let search_timer = PhaseTimer::new("monte carlo search");
         pmc.run(
             &model,
             &mut poses,
@@ -479,14 +483,115 @@ impl Vina {
             &mut Rng64::new(self.seed),
             Option::<fn(f64)>::None,
         );
+        drop(search_timer);
         let mut unique = vec![];
         for pose in poses {
             add_to_output_container(&mut unique, pose, min_rmsd, n_poses);
         }
         self.finalize_poses(unique)
     }
+    /// Runs one single-threaded Monte Carlo chain with the docking settings of
+    /// `global_search` and returns its best energy. Intended for benchmarks.
+    #[doc(hidden)]
+    pub fn bench_single_chain(&self, seed: u64, global_steps: Option<u32>) -> Result<Fl, String> {
+        self.ready()?;
+        let heuristic =
+            self.model.num_movable_atoms() + 10 * self.model.get_size().num_degrees_of_freedom();
+        let mc = MonteCarlo {
+            global_steps: global_steps.unwrap_or((105 * (50 + heuristic)) as u32),
+            local_steps: (25 + self.model.num_movable_atoms()) as u32 / 3,
+            num_saved_mins: 9,
+            hunt_cap: Vec3::new(10.0, 10.0, 10.0),
+            ..Default::default()
+        };
+        let grid = self.grid.as_ref().unwrap();
+        let mut model = SearchModel::new(
+            self.model.clone(),
+            self.precalculate.as_ref().unwrap(),
+            grid,
+        );
+        let (a, b) = grid.corners();
+        let best = mc.run_best(&mut model, a, b, None, &mut Rng64::new(seed));
+        Ok(best.e)
+    }
+
+    /// Times the components of one energy/gradient evaluation over random
+    /// in-box conformations. Intended for benchmarks.
+    #[doc(hidden)]
+    pub fn bench_eval_parts(&self, iterations: usize) -> Result<Vec<(&'static str, f64)>, String> {
+        use crate::quasi_newton::QuasiNewtonModel;
+        use std::time::Instant;
+        self.ready()?;
+        let grid = self.grid.as_ref().unwrap();
+        let p = self.precalculate.as_ref().unwrap();
+        let mut model = self.model.clone();
+        let size = model.get_size();
+        let (a, b) = grid.corners();
+        let mut rng = Rng64::new(1);
+        let confs: Vec<_> = (0..64)
+            .map(|_| {
+                let mut c = crate::conf::Conf::new(&size);
+                c.randomize(a, b, &mut rng);
+                c
+            })
+            .collect();
+        let mut g = Change::new(&size);
+        let v = Vec3::new(10.0, 10.0, 10.0);
+        let mut sink = 0.0;
+        let mut t_set = 0.0;
+        let mut t_grid = 0.0;
+        let mut t_intra = 0.0;
+        let mut t_deriv = 0.0;
+        let total = Instant::now();
+        for k in 0..iterations {
+            let c = &confs[k % confs.len()];
+            let t0 = Instant::now();
+            model.set(c);
+            let t1 = Instant::now();
+            sink += grid.eval_deriv(&mut model, v[1]);
+            let t2 = Instant::now();
+            sink += model.bench_pair_terms(p, v);
+            let t3 = Instant::now();
+            model.bench_write_derivatives(&mut g);
+            let t4 = Instant::now();
+            t_set += (t1 - t0).as_secs_f64();
+            t_grid += (t2 - t1).as_secs_f64();
+            t_intra += (t3 - t2).as_secs_f64();
+            t_deriv += (t4 - t3).as_secs_f64();
+        }
+        let t_total = total.elapsed().as_secs_f64();
+        let mut search = SearchModel::new(self.model.clone(), p, grid);
+        let full = Instant::now();
+        for k in 0..iterations {
+            search.set_conf(&confs[k % confs.len()]);
+            sink += search.eval_deriv(v, &mut g);
+        }
+        let t_full = full.elapsed().as_secs_f64();
+        std::hint::black_box(sink);
+        let per = |t: f64| t / iterations as f64 * 1e9;
+        let pairs: usize = self
+            .model
+            .ligands
+            .iter()
+            .map(|l| l.pairs.len())
+            .sum::<usize>()
+            + self.model.inter_pairs.len()
+            + self.model.other_pairs.len();
+        Ok(vec![
+            ("[movable atoms]", self.model.num_movable_atoms() as f64),
+            ("[pairs]", pairs as f64),
+            ("set_conf", per(t_set)),
+            ("grid", per(t_grid)),
+            ("pairs", per(t_intra)),
+            ("derivatives", per(t_deriv)),
+            ("sum(parts, timed)", per(t_total)),
+            ("set_conf+eval_deriv", per(t_full)),
+        ])
+    }
+
     pub fn finalize_poses(&mut self, mut unique: OutputContainer) -> Result<(), String> {
         self.ready()?;
+        let _t = PhaseTimer::new("refinement");
         let size = self.model.get_size();
         if unique.is_empty()
             || unique.iter().any(|pose| {
@@ -708,11 +813,7 @@ fn optimize_model<G: IGrid<Model>>(
     out: &mut OutputType,
     steps: u32,
 ) {
-    let mut adapter = SearchModel {
-        model: model.clone(),
-        precalculate: p,
-        grid,
-    };
+    let mut adapter = SearchModel::new(model.clone(), p, grid);
     let mut gradient = Change::new(&model.get_size());
     QuasiNewton {
         max_steps: steps,
@@ -720,4 +821,127 @@ fn optimize_model<G: IGrid<Model>>(
     }
     .optimize(&mut adapter, out, &mut gradient, AUTHENTIC, &mut 0);
     *model = adapter.model;
+}
+
+/// Prints a phase's wall time to stderr when `RUSTDOCK_TIMING` is set.
+struct PhaseTimer {
+    name: &'static str,
+    start: Option<std::time::Instant>,
+}
+
+impl PhaseTimer {
+    fn new(name: &'static str) -> Self {
+        let enabled = std::env::var_os("RUSTDOCK_TIMING").is_some();
+        Self {
+            name,
+            start: enabled.then(std::time::Instant::now),
+        }
+    }
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            eprintln!(
+                "[timing] {:<20} {:>9.3} ms",
+                self.name,
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod performance_equivalence_tests {
+    //! The search fast paths must reproduce the reference evaluation exactly.
+    use super::*;
+    use crate::quasi_newton::QuasiNewtonModel;
+
+    fn fixture(path: &str) -> String {
+        format!(
+            "{}/../../reference/example/basic_docking/solution/{path}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    fn engine(cpu: usize) -> Vina {
+        let mut v = Vina::new("vina", cpu, 42, false).unwrap();
+        v.set_receptor(&fixture("1iep_receptor.pdbqt"), "").unwrap();
+        v.set_ligand_from_file(&fixture("1iep_ligand.pdbqt"))
+            .unwrap();
+        v.compute_vina_maps(
+            Vec3::new(15.19, 53.903, 16.917),
+            Vec3::new(20.0, 20.0, 20.0),
+            0.375,
+            false,
+        )
+        .unwrap();
+        v
+    }
+
+    #[test]
+    fn threaded_maps_are_bitwise_identical() {
+        let serial = engine(1);
+        let threaded = engine(4);
+        let (a, b) = (serial.metal_grid().unwrap(), threaded.metal_grid().unwrap());
+        let mut compared = 0;
+        for t in 0..crate::atom_constants::XS_TYPE_SIZE {
+            if let (Some(ga), Some(gb)) = (a.grid_for_type(t), b.grid_for_type(t)) {
+                let (da, db) = (ga.data.as_slice(), gb.data.as_slice());
+                assert_eq!(da.len(), db.len());
+                assert!(da.iter().zip(db).all(|(x, y)| x.to_bits() == y.to_bits()));
+                compared += usize::from(!da.is_empty());
+            }
+        }
+        assert!(compared >= 4);
+    }
+
+    #[test]
+    fn compiled_pair_evaluation_matches_model_bitwise() {
+        let v = engine(1);
+        let grid = v.grid.as_ref().unwrap();
+        let p = v.precalculate.as_ref().unwrap();
+        let size = v.model.get_size();
+        let (a, b) = grid.corners();
+        let mut rng = Rng64::new(3);
+        let mut fast = SearchModel::new(v.model.clone(), p, grid);
+        let mut reference = v.model.clone();
+        for k in 0..300 {
+            let mut c = crate::conf::Conf::new(&size);
+            c.randomize(a, b, &mut rng);
+            // Mix wide-open and compact (clashing) conformations.
+            if k % 2 == 0 {
+                c.ligands[0].rigid.position = (a + b) * 0.5;
+            }
+            let hunt = if k % 3 == 0 {
+                AUTHENTIC
+            } else {
+                Vec3::new(10.0, 10.0, 10.0)
+            };
+            let (mut g_fast, mut g_ref) = (Change::new(&size), Change::new(&size));
+            fast.set_conf(&c);
+            reference.set(&c);
+            let e_fast = fast.eval_deriv(hunt, &mut g_fast);
+            let e_ref = reference.eval_deriv_with_grid(p, grid, hunt, &mut g_ref);
+            assert_eq!(e_fast.to_bits(), e_ref.to_bits(), "energy differs at {k}");
+            assert_eq!(g_fast, g_ref, "gradient differs at {k}");
+            assert!(fast
+                .model
+                .minus_forces
+                .iter()
+                .zip(&reference.minus_forces)
+                .all(|(x, y)| x.data.map(f64::to_bits) == y.data.map(f64::to_bits)));
+        }
+    }
+
+    #[test]
+    fn docking_results_do_not_depend_on_thread_count() {
+        let mut poses = Vec::new();
+        for cpu in [1, 3] {
+            let mut v = engine(cpu);
+            v.global_search(5, 4, 1.0, 3000).unwrap();
+            poses.push(v.get_poses(4, 3.0).unwrap());
+        }
+        assert_eq!(poses[0], poses[1]);
+    }
 }

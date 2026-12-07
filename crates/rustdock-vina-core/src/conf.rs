@@ -182,16 +182,46 @@ impl RigidConf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct LigandChange {
     pub rigid: RigidChange,
     pub torsions: Vec<Fl>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+impl Clone for LigandChange {
+    fn clone(&self) -> Self {
+        Self {
+            rigid: self.rigid.clone(),
+            torsions: self.torsions.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.rigid.clone_from(&source.rigid);
+        self.torsions.clone_from(&source.torsions);
+    }
+}
+
+#[derive(Debug, PartialEq, Default)]
 pub struct LigandConf {
     pub rigid: RigidConf,
     pub torsions: Vec<Fl>,
+}
+
+impl Clone for LigandConf {
+    fn clone(&self) -> Self {
+        Self {
+            rigid: self.rigid.clone(),
+            torsions: self.torsions.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.rigid.clone_from(&source.rigid);
+        self.torsions.clone_from(&source.torsions);
+    }
 }
 
 impl LigandConf {
@@ -211,14 +241,40 @@ impl LigandConf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct ResidueChange {
     pub torsions: Vec<Fl>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+impl Clone for ResidueChange {
+    fn clone(&self) -> Self {
+        Self {
+            torsions: self.torsions.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.torsions.clone_from(&source.torsions);
+    }
+}
+
+#[derive(Debug, PartialEq, Default)]
 pub struct ResidueConf {
     pub torsions: Vec<Fl>,
+}
+
+impl Clone for ResidueConf {
+    fn clone(&self) -> Self {
+        Self {
+            torsions: self.torsions.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.torsions.clone_from(&source.torsions);
+    }
 }
 
 impl ResidueConf {
@@ -235,10 +291,25 @@ impl ResidueConf {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Change {
     pub ligands: Vec<LigandChange>,
     pub flex: Vec<ResidueChange>,
+}
+
+impl Clone for Change {
+    fn clone(&self) -> Self {
+        Self {
+            ligands: self.ligands.clone(),
+            flex: self.flex.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.ligands.clone_from(&source.ligands);
+        self.flex.clone_from(&source.flex);
+    }
 }
 
 impl Change {
@@ -310,6 +381,46 @@ impl Change {
         panic!("change index out of range");
     }
 
+    /// Writes the flattened values (same order as `get`) into `out`.
+    pub fn write_flat(&self, out: &mut [Fl]) {
+        let mut k = 0;
+        for ligand in &self.ligands {
+            out[k..k + 3].copy_from_slice(&ligand.rigid.position.data);
+            out[k + 3..k + 6].copy_from_slice(&ligand.rigid.orientation.data);
+            k += 6;
+            out[k..k + ligand.torsions.len()].copy_from_slice(&ligand.torsions);
+            k += ligand.torsions.len();
+        }
+        for residue in &self.flex {
+            out[k..k + residue.torsions.len()].copy_from_slice(&residue.torsions);
+            k += residue.torsions.len();
+        }
+        debug_assert_eq!(k, out.len());
+    }
+
+    /// Reads flattened values (same order as `get`) from `src`.
+    pub fn read_flat(&mut self, src: &[Fl]) {
+        let mut k = 0;
+        for ligand in &mut self.ligands {
+            ligand.rigid.position.data.copy_from_slice(&src[k..k + 3]);
+            ligand
+                .rigid
+                .orientation
+                .data
+                .copy_from_slice(&src[k + 3..k + 6]);
+            k += 6;
+            let len = ligand.torsions.len();
+            ligand.torsions.copy_from_slice(&src[k..k + len]);
+            k += len;
+        }
+        for residue in &mut self.flex {
+            let len = residue.torsions.len();
+            residue.torsions.copy_from_slice(&src[k..k + len]);
+            k += len;
+        }
+        debug_assert_eq!(k, src.len());
+    }
+
     pub fn num_floats(&self) -> usize {
         self.ligands
             .iter()
@@ -323,10 +434,25 @@ impl Change {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default)]
 pub struct Conf {
     pub ligands: Vec<LigandConf>,
     pub flex: Vec<ResidueConf>,
+}
+
+impl Clone for Conf {
+    fn clone(&self) -> Self {
+        Self {
+            ligands: self.ligands.clone(),
+            flex: self.flex.clone(),
+        }
+    }
+
+    /// Reuses existing allocations; the search loop copies these every step.
+    fn clone_from(&mut self, source: &Self) {
+        self.ligands.clone_from(&source.ligands);
+        self.flex.clone_from(&source.flex);
+    }
 }
 
 impl Conf {
