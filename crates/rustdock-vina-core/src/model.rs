@@ -20,7 +20,7 @@ use crate::non_cache::NonCache;
 use crate::non_cache::NonCacheModel;
 use crate::precalculate::{PrecalculateByAtom, PrecalculateByAtomModel};
 use crate::quasi_newton::QuasiNewtonModel;
-use crate::simd::F64x2;
+use crate::simd::{F32x4, F64x2};
 use crate::szv_grid::SzvGridModel;
 use crate::tree::{
     count_torsions, FlatFrame, FlatKinematics, FlexibleBody, ForceTorque, MainBranch,
@@ -1735,17 +1735,23 @@ impl<'a, G> SearchModel<'a, G> {
         let mut e = 0.0;
         let coords = &self.scratch_model.coords;
         let forces = &mut self.scratch_model.minus_forces;
-        for (i, map_t) in self.topology.active_xs_map_types.iter().enumerate() {
-            if let Some(t) = *map_t {
+        for ((&map_t, &coord), force) in self
+            .topology
+            .active_xs_map_types
+            .iter()
+            .zip(coords)
+            .zip(forces.iter_mut())
+        {
+            if let Some(t) = map_t {
                 if let Some(grid) = grids[t as usize] {
                     let mut deriv = ZERO_VEC;
-                    e += grid.evaluate_with_deriv(coords[i], slope, v[1], &mut deriv);
-                    forces[i] = deriv;
+                    e += grid.evaluate_with_deriv(coord, slope, v[1], &mut deriv);
+                    *force = deriv;
                 } else {
-                    forces[i] = ZERO_VEC;
+                    *force = ZERO_VEC;
                 }
             } else {
-                forces[i] = ZERO_VEC;
+                *force = ZERO_VEC;
             }
         }
         for set in &self.topology.pair_plan.sets {
@@ -1773,21 +1779,95 @@ impl<'a, G> SearchModel<'a, G> {
         let mut e = 0.0;
         let coords = &self.scratch_model.coords;
         let forces = &mut self.scratch_model.minus_forces;
-        for (i, map_t) in self.topology.active_xs_map_types.iter().enumerate() {
-            if let Some(t) = *map_t {
+        for ((&map_t, &coord), force) in self
+            .topology
+            .active_xs_map_types
+            .iter()
+            .zip(coords)
+            .zip(forces.iter_mut())
+        {
+            if let Some(t) = map_t {
                 if let Some(grid) = grids[t as usize] {
                     let mut deriv = ZERO_VEC;
-                    e += grid.evaluate_with_deriv(coords[i], slope, v[1], &mut deriv);
-                    forces[i] = deriv;
+                    e += grid.evaluate_with_deriv(coord, slope, v[1], &mut deriv);
+                    *force = deriv;
                 } else {
-                    forces[i] = ZERO_VEC;
+                    *force = ZERO_VEC;
                 }
             } else {
-                forces[i] = ZERO_VEC;
+                *force = ZERO_VEC;
             }
         }
         for set in &self.topology.pair_plan.sets {
             e += set.eval_deriv(self.precalculate, v[set.v_index], coords, forces);
+        }
+        self.topology.kinematics.write_derivatives(
+            &self.frames,
+            coords,
+            forces,
+            &mut self.node_ft,
+            gradient,
+        );
+        e
+    }
+
+    /// Approximate `--precision fast` evaluation path using `FastGrid` (`f32` voxels)
+    /// and `FastPairTables` (`f32` pair-potential tables) with `F32x4` pair scratch buffers.
+    #[inline]
+    pub fn eval_deriv_with_fast_grids_and_pairs(
+        &mut self,
+        grids: &[Option<FastGrid>; XS_TYPE_SIZE],
+        pair_tables: &FastPairTables,
+        slope: Fl,
+        v: Vec3,
+        gradient: &mut Change,
+        coords_f32: &mut [[f32; 4]],
+        forces_f32: &mut [[f32; 4]],
+    ) -> Fl {
+        let mut e = 0.0;
+        let coords = &self.scratch_model.coords;
+        let forces = &mut self.scratch_model.minus_forces;
+        for ((&map_t, &coord), force) in self
+            .topology
+            .active_xs_map_types
+            .iter()
+            .zip(coords)
+            .zip(forces.iter_mut())
+        {
+            if let Some(t) = map_t {
+                if let Some(grid) = &grids[t as usize] {
+                    let mut deriv = ZERO_VEC;
+                    e += grid.evaluate_with_deriv(coord, slope, v[1], &mut deriv);
+                    *force = deriv;
+                } else {
+                    *force = ZERO_VEC;
+                }
+            } else {
+                *force = ZERO_VEC;
+            }
+        }
+        if !self.topology.pair_plan.sets.is_empty() && !coords.is_empty() {
+            // Shift coordinates by `coords[0]` in f64 before casting to f32 so
+            // relative pair vectors keep full 24-bit precision even at large coordinates.
+            let origin = coords[0];
+            for (dst, src) in coords_f32.iter_mut().zip(coords.iter()) {
+                *dst = [
+                    (src.data[0] - origin.data[0]) as f32,
+                    (src.data[1] - origin.data[1]) as f32,
+                    (src.data[2] - origin.data[2]) as f32,
+                    0.0,
+                ];
+            }
+            forces_f32.fill([0.0; 4]);
+            for set in &self.topology.pair_plan.sets {
+                e += set.eval_deriv_fast(pair_tables, v[set.v_index], coords_f32, forces_f32);
+            }
+            let n_mov = self.topology.num_active_movable;
+            for (force, f32_force) in forces[..n_mov].iter_mut().zip(&forces_f32[..n_mov]) {
+                force.data[0] += f32_force[0] as Fl;
+                force.data[1] += f32_force[1] as Fl;
+                force.data[2] += f32_force[2] as Fl;
+            }
         }
         self.topology.kinematics.write_derivatives(
             &self.frames,
@@ -1926,19 +2006,19 @@ impl<G: IGrid<Model>> QuasiNewtonModel for SearchModel<'_, G> {
     }
 }
 
-/// Branch-free curl scaling for `(energy, force)` matching `curl_with_derivative` bit-for-bit.
+/// Fast-path curl scaling for `(energy, force)` matching `curl_with_derivative` bit-for-bit.
+/// Bypasses the floating-point division whenever `energy <= 0.0` (~90% of pairs).
 #[inline(always)]
 fn curl_with_derivative_vec(energy: &mut Fl, derivative: &mut Vec3, v: Fl) {
     let e = *energy;
-    let active = e > 0.0 && not_max(v);
-    let ratio = if v < EPSILON_FL {
-        0.0
-    } else {
-        v / (v + e.max(0.0))
-    };
-    let tmp = if active { ratio } else { 1.0 };
-    *energy = e * tmp;
-    *derivative *= sqr(tmp);
+    if e > 0.0 && not_max(v) {
+        let tmp = if v < EPSILON_FL { 0.0 } else { v / (v + e) };
+        *energy = e * tmp;
+        let scale = sqr(tmp);
+        derivative.data[0] *= scale;
+        derivative.data[1] *= scale;
+        derivative.data[2] *= scale;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2024,6 +2104,265 @@ impl PairPlan {
     }
 }
 
+/// Compact `f32` pair-potential lookup tables for `--precision fast` search mode.
+///
+/// Stores `(energy, dor)` in 8 bytes/entry (half the `f64` table size) to reduce
+/// L1/L2 cache footprint during inner-loop pair evaluations.
+#[derive(Debug, Clone)]
+pub struct FastPairTables {
+    smooth_f32: Vec<(f32, f32)>,
+    factor: f32,
+    cutoff_sqr: f32,
+    max_cutoff_sqr: f32,
+}
+
+impl FastPairTables {
+    pub fn from_precalculate(p: &PrecalculateByAtom) -> Self {
+        let to_f32 = |x: Fl| x.clamp(-(f32::MAX as Fl), f32::MAX as Fl) as f32;
+        let smooth_f32 = p
+            .smooth_tables()
+            .iter()
+            .map(|&(e, dor)| (to_f32(e), to_f32(dor)))
+            .collect();
+        Self {
+            smooth_f32,
+            factor: p.factor() as f32,
+            cutoff_sqr: p.cutoff_sqr() as f32,
+            max_cutoff_sqr: p.max_cutoff_sqr() as f32,
+        }
+    }
+
+    #[inline(always)]
+    pub fn smooth_tables(&self) -> &[(f32, f32)] {
+        &self.smooth_f32
+    }
+
+    #[inline(always)]
+    pub fn factor(&self) -> f32 {
+        self.factor
+    }
+
+    #[inline(always)]
+    pub fn cutoff_sqr(&self) -> f32 {
+        self.cutoff_sqr
+    }
+
+    #[inline(always)]
+    pub fn max_cutoff_sqr(&self) -> f32 {
+        self.max_cutoff_sqr
+    }
+}
+
+/// Pre-resolved bit-exact Vina/Vinardo (`Cache`) search model.
+///
+/// Wraps a lightweight `SearchModel<'a, Cache>` created via `SearchModel::from_shared`
+/// together with pre-resolved `[Option<&'a Grid>; XS_TYPE_SIZE]` references and `slope`,
+/// bypassing `DockingGrid` enum dispatch, `Cache::eval_deriv`'s per-atom `Atom` scan,
+/// `canonical_xs_map_type`, and single-thread `!is_cloned` model sync overhead.
+#[derive(Clone)]
+pub struct ExactCacheSearchModel<'a> {
+    inner: SearchModel<'a, Cache>,
+    grids: [Option<&'a Grid>; XS_TYPE_SIZE],
+    slope: Fl,
+}
+
+impl<'a> ExactCacheSearchModel<'a> {
+    pub fn new(model: &Model, precalculate: &'a PrecalculateByAtom, cache: &'a Cache) -> Self {
+        let topology = Arc::new(SearchTopology::new(model, precalculate));
+        Self::from_shared(topology, precalculate, cache)
+    }
+
+    pub fn from_shared(
+        topology: Arc<SearchTopology>,
+        precalculate: &'a PrecalculateByAtom,
+        cache: &'a Cache,
+    ) -> Self {
+        let inner = SearchModel::from_shared(topology, precalculate, cache);
+        let grids = std::array::from_fn(|t| cache.grid_for_type(t));
+        Self {
+            inner,
+            grids,
+            slope: cache.slope(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn topology(&self) -> &Arc<SearchTopology> {
+        self.inner.topology()
+    }
+
+    #[inline(always)]
+    pub fn active_coords(&self) -> &[Vec3] {
+        self.inner.active_coords()
+    }
+
+    #[inline(always)]
+    pub fn active_minus_forces(&self) -> &[Vec3] {
+        self.inner.active_minus_forces()
+    }
+
+    pub fn owned_scratch_heap_bytes(&self) -> usize {
+        self.inner.owned_scratch_heap_bytes()
+    }
+}
+
+impl GyrationRadiusModel for ExactCacheSearchModel<'_> {
+    #[inline]
+    fn gyration_radius(&self, index: usize) -> Fl {
+        self.inner.gyration_radius(index)
+    }
+}
+
+impl QuasiNewtonModel for ExactCacheSearchModel<'_> {
+    #[inline]
+    fn set_conf(&mut self, conf: &Conf) {
+        self.inner.set_conf(conf);
+    }
+
+    #[inline]
+    fn eval_deriv(&mut self, v: Vec3, gradient: &mut Change) -> Fl {
+        self.inner
+            .eval_deriv_with_grids(&self.grids, self.slope, v, gradient)
+    }
+}
+
+impl MonteCarloModel for ExactCacheSearchModel<'_> {
+    #[inline]
+    fn size(&self) -> ConfSize {
+        self.inner.size()
+    }
+
+    #[inline]
+    fn heavy_atom_movable_coords(&self) -> Vec<Vec3> {
+        self.inner.heavy_atom_movable_coords()
+    }
+
+    #[inline]
+    fn fill_heavy_atom_movable_coords(&self, out: &mut Vec<Vec3>) {
+        self.inner.fill_heavy_atom_movable_coords(out);
+    }
+}
+
+/// High-throughput `--precision fast` Vina/Vinardo search model.
+///
+/// Shares `f32` affinity grids (`Arc<[Option<FastGrid>; XS_TYPE_SIZE]>`) and
+/// `f32` pair-potential tables (`Arc<FastPairTables>`) across worker threads,
+/// while each worker clones only lightweight `SearchModel` scratch buffers.
+#[derive(Clone)]
+pub struct FastCacheSearchModel<'a> {
+    inner: SearchModel<'a, Cache>,
+    grids: Arc<[Option<FastGrid>; XS_TYPE_SIZE]>,
+    pair_tables: Arc<FastPairTables>,
+    slope: Fl,
+    coords_f32: Vec<[f32; 4]>,
+    forces_f32: Vec<[f32; 4]>,
+}
+
+impl<'a> FastCacheSearchModel<'a> {
+    pub fn new(model: &Model, precalculate: &'a PrecalculateByAtom, cache: &'a Cache) -> Self {
+        let topology = Arc::new(SearchTopology::new(model, precalculate));
+        let mut active_types = [false; XS_TYPE_SIZE];
+        for &map_t in topology.active_xs_map_types() {
+            if let Some(t) = map_t {
+                active_types[t as usize] = true;
+            }
+        }
+        let grids = Arc::new(std::array::from_fn(|t| {
+            if active_types[t] {
+                cache.grid_for_type(t).map(FastGrid::from_grid)
+            } else {
+                None
+            }
+        }));
+        let pair_tables = Arc::new(FastPairTables::from_precalculate(precalculate));
+        Self::from_shared(topology, precalculate, cache, grids, pair_tables)
+    }
+
+    pub fn from_shared(
+        topology: Arc<SearchTopology>,
+        precalculate: &'a PrecalculateByAtom,
+        cache: &'a Cache,
+        grids: Arc<[Option<FastGrid>; XS_TYPE_SIZE]>,
+        pair_tables: Arc<FastPairTables>,
+    ) -> Self {
+        let n_active = topology.num_active_total();
+        let inner = SearchModel::from_shared(topology, precalculate, cache);
+        Self {
+            inner,
+            grids,
+            pair_tables,
+            slope: cache.slope(),
+            coords_f32: vec![[0.0; 4]; n_active],
+            forces_f32: vec![[0.0; 4]; n_active],
+        }
+    }
+
+    #[inline(always)]
+    pub fn topology(&self) -> &Arc<SearchTopology> {
+        self.inner.topology()
+    }
+
+    #[inline(always)]
+    pub fn pair_tables(&self) -> &Arc<FastPairTables> {
+        &self.pair_tables
+    }
+
+    #[inline(always)]
+    pub fn grids(&self) -> &Arc<[Option<FastGrid>; XS_TYPE_SIZE]> {
+        &self.grids
+    }
+
+    pub fn owned_scratch_heap_bytes(&self) -> usize {
+        self.inner.owned_scratch_heap_bytes()
+            + self.coords_f32.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.forces_f32.capacity() * std::mem::size_of::<[f32; 4]>()
+    }
+}
+
+impl GyrationRadiusModel for FastCacheSearchModel<'_> {
+    #[inline]
+    fn gyration_radius(&self, index: usize) -> Fl {
+        self.inner.gyration_radius(index)
+    }
+}
+
+impl QuasiNewtonModel for FastCacheSearchModel<'_> {
+    #[inline]
+    fn set_conf(&mut self, conf: &Conf) {
+        self.inner.set_conf(conf);
+    }
+
+    #[inline]
+    fn eval_deriv(&mut self, v: Vec3, gradient: &mut Change) -> Fl {
+        self.inner.eval_deriv_with_fast_grids_and_pairs(
+            &self.grids,
+            &self.pair_tables,
+            self.slope,
+            v,
+            gradient,
+            &mut self.coords_f32,
+            &mut self.forces_f32,
+        )
+    }
+}
+
+impl MonteCarloModel for FastCacheSearchModel<'_> {
+    #[inline]
+    fn size(&self) -> ConfSize {
+        self.inner.size()
+    }
+
+    #[inline]
+    fn heavy_atom_movable_coords(&self) -> Vec<Vec3> {
+        self.inner.heavy_atom_movable_coords()
+    }
+
+    #[inline]
+    fn fill_heavy_atom_movable_coords(&self, out: &mut Vec<Vec3>) {
+        self.inner.fill_heavy_atom_movable_coords(out);
+    }
+}
+
 impl CompiledPairSet {
     /// Bit-identical to `eval_interacting_pairs_deriv` over the same pairs.
     #[inline]
@@ -2064,8 +2403,8 @@ impl CompiledPairSet {
                     // per-table length, and `table` addresses a whole table.
                     let (p1, p2) =
                         unsafe { (*smooth.get_unchecked(base), *smooth.get_unchecked(base + 1)) };
-                    let v1 = F64x2::new(p1.0, p1.1);
-                    let v2 = F64x2::new(p2.0, p2.1);
+                    let v1 = F64x2::from_array([p1.0, p1.1]);
+                    let v2 = F64x2::from_array([p2.0, p2.1]);
                     let interp = v1.add(F64x2::splat(rem).mul(v2.sub(v1)));
                     let mut pair_e = interp.lo();
                     let dor = interp.hi();
@@ -2081,6 +2420,76 @@ impl CompiledPairSet {
             unsafe { *forces.get_unchecked_mut(a) = force_a };
         }
         e
+    }
+
+    /// Approximate `--precision fast` pair evaluation using `f32` lookup tables
+    /// (`FastPairTables`) and `F32x4` SIMD vector force updates.
+    #[inline]
+    fn eval_deriv_fast(
+        &self,
+        tables: &FastPairTables,
+        v: Fl,
+        coords_f32: &[[f32; 4]],
+        forces_f32: &mut [[f32; 4]],
+    ) -> Fl {
+        let cutoff_sqr = if self.with_max_cutoff {
+            tables.max_cutoff_sqr
+        } else {
+            tables.cutoff_sqr
+        };
+        assert!(self.atom_bound <= coords_f32.len() && self.atom_bound <= forces_f32.len());
+        let smooth = &tables.smooth_f32;
+        let factor = tables.factor;
+        let curl_enabled = not_max(v);
+        let v_f32 = v as f32;
+        let v_tiny = v < EPSILON_FL;
+        let mut e = 0.0_f32;
+        for &(a_u32, start, end) in &self.groups {
+            let a = a_u32 as usize;
+            // SAFETY: every `a` in `groups` is < atom_bound <= coords_f32.len(), forces_f32.len().
+            let coord_a = F32x4::from_array(unsafe { *coords_f32.get_unchecked(a) });
+            let mut force_a = F32x4::from_array(unsafe { *forces_f32.get_unchecked(a) });
+            // SAFETY: `start..end` was built from `self.targets.len()`.
+            let group_targets = unsafe { self.targets.get_unchecked(start as usize..end as usize) };
+            for target in group_targets {
+                let b = target.b as usize;
+                // SAFETY: b < atom_bound <= coords_f32.len().
+                let r = F32x4::from_array(unsafe { *coords_f32.get_unchecked(b) }).sub(coord_a);
+                let r_sq = r.mul(r).to_array();
+                let r2 = r_sq[0] + r_sq[1] + r_sq[2];
+                if r2 < cutoff_sqr {
+                    let r2_factored = factor * r2;
+                    let i1 = r2_factored as usize;
+                    let rem = r2_factored - r2_factored.floor();
+                    let base = target.table as usize + i1;
+                    debug_assert!(base + 1 < smooth.len());
+                    // SAFETY: `r2 < cutoff_sqr` guarantees `i1 + 1 < table_len`
+                    // (`PrecalculateByAtom` pads tables by `+ 3`) and `table` addresses a valid table.
+                    let (p1, p2) =
+                        unsafe { (*smooth.get_unchecked(base), *smooth.get_unchecked(base + 1)) };
+                    let mut pair_e = rem.mul_add(p2.0 - p1.0, p1.0);
+                    let mut dor = rem.mul_add(p2.1 - p1.1, p1.1);
+                    if pair_e > 0.0 && curl_enabled {
+                        let tmp = if v_tiny {
+                            0.0_f32
+                        } else {
+                            v_f32 / (v_f32 + pair_e)
+                        };
+                        pair_e *= tmp;
+                        dor *= tmp * tmp;
+                    }
+                    let f = r.mul(F32x4::splat(dor));
+                    e += pair_e;
+                    force_a = force_a.sub(f);
+                    // SAFETY: b < atom_bound <= forces_f32.len(); b != a since a < b.
+                    let fb = unsafe { forces_f32.get_unchecked_mut(b) };
+                    *fb = F32x4::from_array(*fb).add(f).to_array();
+                }
+            }
+            // SAFETY: a < atom_bound <= forces_f32.len().
+            unsafe { *forces_f32.get_unchecked_mut(a) = force_a.to_array() };
+        }
+        e as Fl
     }
 }
 
@@ -2112,6 +2521,10 @@ impl<G: IGrid<Model>> MonteCarloModel for SearchModel<'_, G> {
         let mut out = Vec::with_capacity(self.topology.heavy_active_indices.len());
         self.fill_heavy_atom_movable_coords(&mut out);
         out
+    }
+    #[inline]
+    fn fill_heavy_atom_movable_coords(&self, out: &mut Vec<Vec3>) {
+        SearchModel::fill_heavy_atom_movable_coords(self, out);
     }
 }
 
@@ -2940,5 +3353,121 @@ mod tests {
         }
         reference.push_str("ENDMDL\n");
         assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn exact_and_fast_cache_search_models_verify_parity_and_buffer_reuse() {
+        use crate::parse_pdbqt::{parse_ligand_pdbqt_from_file, parse_receptor_pdbqt};
+        use crate::precalculate::Precalculate;
+        use crate::random::Rng64;
+
+        let mut model = parse_receptor_pdbqt(
+            &example_fixture("basic_docking/solution/1iep_receptor.pdbqt"),
+            "",
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        let ligand = parse_ligand_pdbqt_from_file(
+            &example_fixture("basic_docking/solution/1iep_ligand.pdbqt"),
+            AtomTyping::Xs,
+        )
+        .unwrap();
+        model.append(&ligand);
+
+        let sf = vina_scoring();
+        let p_atom = PrecalculateByAtom::new(&sf, &model, MAX_FL, 32.0);
+        let p_type = Precalculate::new(&sf, MAX_FL, 32.0);
+        let gd = grid_dims_from_center_size(
+            Vec3::new(15.19, 53.903, 16.917),
+            Vec3::new(20.0, 20.0, 20.0),
+            0.375,
+        );
+        let mut cache = Cache::with_dims(gd, 1e6);
+        let types = model.get_movable_atom_types(AtomTyping::Xs);
+        cache.populate_with_threads(&model, &p_type, &types, 2);
+
+        let mut exact = ExactCacheSearchModel::new(&model, &p_atom, &cache);
+        let mut exact_clone = exact.clone();
+        assert!(exact.owned_scratch_heap_bytes() < 5120);
+        assert!(exact_clone.owned_scratch_heap_bytes() < 5120);
+
+        let mut fast = FastCacheSearchModel::new(&model, &p_atom, &cache);
+        let mut fast_clone = fast.clone();
+        assert!(fast.owned_scratch_heap_bytes() < 5120);
+        assert!(fast_clone.owned_scratch_heap_bytes() < 5120);
+        assert_eq!(std::mem::size_of::<(f32, f32)>(), 8);
+        assert_eq!(
+            fast.pair_tables().smooth_tables().len(),
+            p_atom.smooth_tables().len()
+        );
+
+        let size = model.get_size();
+        let (c1, c2) = (cache.corner1(), cache.corner2());
+        let mut rng = Rng64::new(31);
+        let mut reference = model.clone();
+        let mut coords_buf = Vec::with_capacity(64);
+        let coords_ptr = coords_buf.as_ptr();
+
+        for k in 0..50 {
+            let mut conf = Conf::new(&size);
+            conf.randomize(c1, c2, &mut rng);
+            let hunt = if k % 2 == 0 {
+                Vec3::new(1000.0, 1000.0, 1000.0)
+            } else {
+                Vec3::new(10.0, 10.0, 10.0)
+            };
+
+            let mut g_ref = Change::new(&size);
+            let mut g_exact = Change::new(&size);
+            let mut g_exact_clone = Change::new(&size);
+            let mut g_fast = Change::new(&size);
+            let mut g_fast_clone = Change::new(&size);
+
+            reference.set(&conf);
+            let e_ref = reference.eval_deriv_with_grid(&p_atom, &cache, hunt, &mut g_ref);
+
+            exact.set_conf(&conf);
+            let e_exact = exact.eval_deriv(hunt, &mut g_exact);
+            exact_clone.set_conf(&conf);
+            let e_exact_clone = exact_clone.eval_deriv(hunt, &mut g_exact_clone);
+
+            fast.set_conf(&conf);
+            let e_fast = fast.eval_deriv(hunt, &mut g_fast);
+            fast_clone.set_conf(&conf);
+            let e_fast_clone = fast_clone.eval_deriv(hunt, &mut g_fast_clone);
+
+            assert_eq!(e_exact.to_bits(), e_ref.to_bits(), "exact e at {k}");
+            assert_eq!(g_exact, g_ref, "exact g at {k}");
+            assert_eq!(
+                e_exact_clone.to_bits(),
+                e_ref.to_bits(),
+                "exact clone e at {k}"
+            );
+            assert_eq!(g_exact_clone, g_ref, "exact clone g at {k}");
+            assert_eq!(
+                exact.gyration_radius(0).to_bits(),
+                reference.gyration_radius(0).to_bits()
+            );
+
+            // Verify MonteCarloModel::fill_heavy_atom_movable_coords reuses buffer without reallocating.
+            MonteCarloModel::fill_heavy_atom_movable_coords(&exact, &mut coords_buf);
+            assert_eq!(coords_buf.as_ptr(), coords_ptr);
+            assert_eq!(coords_buf, reference.get_heavy_atom_movable_coords());
+
+            assert_eq!(e_fast.to_bits(), e_fast_clone.to_bits());
+            assert_eq!(g_fast, g_fast_clone);
+            assert!(
+                (e_fast - e_ref).abs() < 1e-2,
+                "fast e diff too large at {k}: {e_fast} vs {e_ref}"
+            );
+            for i in 0..g_ref.num_floats() {
+                assert!(
+                    (g_fast.get(i) - g_ref.get(i)).abs() < 5e-2,
+                    "fast grad[{i}] diff too large at {k}: {} vs {}",
+                    g_fast.get(i),
+                    g_ref.get(i)
+                );
+            }
+        }
     }
 }

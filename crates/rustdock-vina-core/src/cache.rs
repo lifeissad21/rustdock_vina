@@ -99,6 +99,11 @@ impl Cache {
         self.gd
     }
 
+    #[inline(always)]
+    pub fn slope(&self) -> Fl {
+        self.slope
+    }
+
     pub fn corner1(&self) -> Vec3 {
         Vec3::new(self.gd[0].begin, self.gd[1].begin, self.gd[2].begin)
     }
@@ -826,6 +831,7 @@ mod tests {
         );
         let p = Precalculate::new(&sf, MAX_FL, 8.0);
         let mut cache = Cache::with_dims(dims, 1e6);
+        assert_eq!(cache.slope(), 1e6);
         cache.populate(&model, &p, &[XS_TYPE_C_H]);
 
         let dir = std::env::temp_dir().join(format!(

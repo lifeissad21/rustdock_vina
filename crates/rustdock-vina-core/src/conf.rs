@@ -1,11 +1,11 @@
 use crate::common::{
-    normalize_angle, normalized_angle, sum, vec_distance_sqr, Fl, Vec3, PI, ZERO_VEC,
+    normalize_angle, normalized_angle, sum, vec_distance_sqr, Fl, Vec3, EPSILON_FL, PI, ZERO_VEC,
 };
 use crate::quaternion::{
     quaternion_difference, quaternion_increment, quaternion_to_r3, random_orientation, Quaternion,
     QT_IDENTITY,
 };
-use crate::random::{random_fl, random_in_box, random_inside_sphere, Rng64};
+use crate::random::{random_fl, random_in_box, random_inside_sphere, FastRng, Rng64};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scale {
@@ -57,6 +57,28 @@ pub fn torsions_increment(torsions: &mut [Fl], change: &[Fl], factor: Fl) {
 pub fn torsions_randomize(torsions: &mut [Fl], generator: &mut Rng64) {
     for torsion in torsions {
         *torsion = random_fl(-PI, PI, generator);
+    }
+}
+
+#[inline]
+pub fn torsions_randomize_fast(torsions: &mut [Fl], generator: &mut FastRng) {
+    for torsion in torsions {
+        *torsion = generator.random_fl(-PI, PI);
+    }
+}
+
+#[inline]
+fn random_orientation_fast(generator: &mut FastRng) -> Quaternion {
+    loop {
+        let q = Quaternion::new(
+            generator.random_normal(0.0, 1.0),
+            generator.random_normal(0.0, 1.0),
+            generator.random_normal(0.0, 1.0),
+            generator.random_normal(0.0, 1.0),
+        );
+        if q.norm() > EPSILON_FL {
+            return q.normalized();
+        }
     }
 }
 
@@ -136,6 +158,12 @@ impl RigidConf {
     pub fn randomize(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut Rng64) {
         self.position = random_in_box(corner1, corner2, generator);
         self.orientation = random_orientation(generator);
+    }
+
+    #[inline]
+    pub fn randomize_fast(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut FastRng) {
+        self.position = generator.random_in_box(corner1, corner2);
+        self.orientation = random_orientation_fast(generator);
     }
 
     #[inline]
@@ -257,6 +285,12 @@ impl LigandConf {
         self.rigid.randomize(corner1, corner2, generator);
         torsions_randomize(&mut self.torsions, generator);
     }
+
+    #[inline]
+    pub fn randomize_fast(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut FastRng) {
+        self.rigid.randomize_fast(corner1, corner2, generator);
+        torsions_randomize_fast(&mut self.torsions, generator);
+    }
 }
 
 #[derive(Debug, PartialEq, Default)]
@@ -313,6 +347,11 @@ impl ResidueConf {
     #[inline]
     pub fn randomize(&mut self, generator: &mut Rng64) {
         torsions_randomize(&mut self.torsions, generator);
+    }
+
+    #[inline]
+    pub fn randomize_fast(&mut self, generator: &mut FastRng) {
+        torsions_randomize_fast(&mut self.torsions, generator);
     }
 }
 
@@ -610,6 +649,17 @@ impl Conf {
             residue.randomize(generator);
         }
     }
+
+    /// Randomizes all ligand and flexible-residue degrees of freedom using `FastRng`.
+    #[inline]
+    pub fn randomize_fast(&mut self, corner1: Vec3, corner2: Vec3, generator: &mut FastRng) {
+        for ligand in &mut self.ligands {
+            ligand.randomize_fast(corner1, corner2, generator);
+        }
+        for residue in &mut self.flex {
+            residue.randomize_fast(generator);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -754,5 +804,40 @@ mod tests {
         assert_eq!(dst, src);
         assert_eq!(dst.coords.as_ptr(), coords_ptr);
         assert_eq!(dst.c.ligands[0].torsions.as_ptr(), torsions_ptr);
+    }
+
+    #[test]
+    fn randomize_fast_produces_valid_deterministic_confs() {
+        let size = ConfSize {
+            ligands: vec![3, 1],
+            flex: vec![2],
+        };
+        let c1 = Vec3::new(-5.0, 1.0, 2.0);
+        let c2 = Vec3::new(3.0, 7.0, 8.0);
+        let mut a = Conf::new(&size);
+        let mut b = Conf::new(&size);
+        let mut rng_a = FastRng::new(77);
+        let mut rng_b = FastRng::new(77);
+        for _ in 0..32 {
+            a.randomize_fast(c1, c2, &mut rng_a);
+            b.randomize_fast(c1, c2, &mut rng_b);
+            assert_eq!(a, b);
+            for lig in &a.ligands {
+                for axis in 0..3 {
+                    assert!(
+                        lig.rigid.position[axis] >= c1[axis] && lig.rigid.position[axis] < c2[axis]
+                    );
+                }
+                assert!((lig.rigid.orientation.norm() - 1.0).abs() < 1e-12);
+                for &t in &lig.torsions {
+                    assert!((-PI..PI).contains(&t));
+                }
+            }
+            for res in &a.flex {
+                for &t in &res.torsions {
+                    assert!((-PI..PI).contains(&t));
+                }
+            }
+        }
     }
 }
